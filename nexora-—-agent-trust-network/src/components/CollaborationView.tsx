@@ -11,6 +11,7 @@ import {
   evaluateSuppliers,
   formatINRFromPaise,
   formatShortTime,
+  renderCanonicalQuotationText,
   truncateHash,
 } from '../shared/domain';
 import type {
@@ -86,7 +87,14 @@ export function CollaborationView({
     value: string | number | boolean
   ) => {
     setEditableSuppliers((prev) =>
-      prev.map((s, i) => (i === idx ? { ...s, [field]: value } : s))
+      prev.map((s, i) => {
+        if (i !== idx) return s;
+        const updated = { ...s, [field]: value };
+        if (field !== 'rawDocumentText') {
+          updated.rawDocumentText = renderCanonicalQuotationText(updated);
+        }
+        return updated;
+      })
     );
     setSaveNotice(null);
   };
@@ -472,9 +480,19 @@ export function CollaborationView({
 
             {activeTask.errorMessage && (
               <div className="rounded-lg border border-red-500/40 bg-red-500/10 px-4 py-3 text-xs text-red-200 space-y-1">
-                <div className="font-semibold flex items-center gap-1.5">
+                <div className="font-semibold flex items-center gap-1.5 flex-wrap">
                   <XCircle className="w-4 h-4" />
-                  Task Failed Honestly ({activeTask.state})
+                  <span>Task Failed Honestly ({activeTask.state})</span>
+                  {activeTask.executionMode && (
+                    <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-red-500/20 border border-red-400/30">
+                      {activeTask.executionMode}
+                    </span>
+                  )}
+                  {activeTask.failureCategory && (
+                    <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-red-500/20 border border-red-400/30">
+                      {activeTask.failureCategory}
+                    </span>
+                  )}
                 </div>
                 <p>{activeTask.errorMessage}</p>
               </div>

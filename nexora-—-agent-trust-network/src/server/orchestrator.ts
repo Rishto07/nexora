@@ -7,15 +7,17 @@ import {
   formatINRFromPaise,
 } from '../shared/domain';
 import type {
+  AgentProfile,
   ContributionArtifact,
+  ModelExecutionMeta,
   PermissionScope,
   ProcurementRequirements,
   ProofReceiptPayload,
+  ProviderFailureCategory,
   SignedEnvelope,
   SupplierQuotation,
   TaskRecord,
   TaskState,
-  VerificationVerdict,
 } from '../shared/types';
 import {
   createSignedEnvelope,
@@ -25,7 +27,15 @@ import {
   verifySignedEnvelope,
 } from './crypto';
 import { createContributionHash, nexoraDb } from './db';
-import { getGeminiModelName, runStructuredGemini } from './gemini';
+import {
+  analysisOutputSchema,
+  createLiveGeminiProvider,
+  ModelProviderError,
+  researchOutputSchema,
+  verificationOutputSchema,
+  type ModelProvider,
+} from './gemini';
+import { verifyTaskSubmission } from './verification';
 
 // Registry of AbortControllers for real Emergency Stop & task cancellation
 const activeControllers = new Map<string, AbortController>();
@@ -45,6 +55,10 @@ export function cancelActiveTaskExecution(taskId: string, reason: string): boole
     });
     task.state = 'CANCELLED';
     task.cancellationReason = reason;
+    task.failureCategory = 'CANCELLED';
+    if (task.executionMeta) {
+      task.executionMeta.failureCategory = 'CANCELLED';
+    }
     task.updatedAt = new Date().toISOString();
     nexoraDb.saveTask(task);
     nexoraDb.logAudit({
@@ -89,20 +103,43 @@ function transitionTask(task: TaskRecord, next: TaskState, note: string): void {
   nexoraDb.saveTask(task);
 }
 
-function ensureNotHalted(taskId: string, signal: AbortSignal): void {
+function ensureNotHalted(taskId: string, signal: AbortSignal, deadlineAtMs: number): void {
   if (nexoraDb.getConfig('emergency_stop') === 'true') {
-    throw new Error('Global Emergency Stop is active. Execution halted and outputs discarded.');
+    throw new ModelProviderError(
+      'EMERGENCY_STOP',
+      'Global Emergency Stop is active. Execution halted and outputs discarded.',
+      false
+    );
   }
   if (nexoraDb.getConfig('network_paused') === 'true') {
-    throw new Error('Network is paused by human operator.');
+    throw new ModelProviderError(
+      'CANCELLED',
+      'Network is paused by human operator.',
+      false
+    );
   }
   if (signal.aborted) {
-    throw new Error('Task cancelled by operator.');
+    throw new ModelProviderError('CANCELLED', 'Task cancelled by operator.', false);
   }
   const current = nexoraDb.getTaskById(taskId);
   if (current?.state === 'CANCELLED') {
-    throw new Error('Task was cancelled concurrently; aborting finalization.');
+    throw new ModelProviderError(
+      'CANCELLED',
+      'Task was cancelled concurrently; aborting finalization.',
+      false
+    );
   }
+  if (Date.now() >= deadlineAtMs) {
+    throw new ModelProviderError('TIMEOUT', 'Task exceeded enforced execution deadline.', false);
+  }
+}
+
+function remainingTimeoutMs(deadlineAtMs: number, perCallCapMs = 45_000): number {
+  const remaining = deadlineAtMs - Date.now();
+  if (remaining <= 0) {
+    throw new ModelProviderError('TIMEOUT', 'Task deadline exhausted before provider call.', false);
+  }
+  return Math.max(50, Math.min(perCallCapMs, remaining));
 }
 
 function sendAndVerifyHermesMessage(params: {
@@ -171,7 +208,7 @@ function sendAndVerifyHermesMessage(params: {
   return envelope;
 }
 
-function signArtifact(params: {
+export function signArtifact(params: {
   taskId: string;
   agentId: string;
   stage: ContributionArtifact['stage'];
@@ -179,6 +216,7 @@ function signArtifact(params: {
   structuredData: Record<string, unknown>;
   evidenceRefs: string[];
   modelUsed: string;
+  quarantined?: boolean;
 }): ContributionArtifact {
   const agent = nexoraDb.getServerAgentById(params.agentId);
   if (!agent) throw new Error(`Agent ${params.agentId} not found`);
@@ -193,6 +231,7 @@ function signArtifact(params: {
     evidenceRefs: params.evidenceRefs,
     modelUsed: params.modelUsed,
     createdAt: new Date().toISOString(),
+    ...(params.quarantined ? { quarantined: true } : {}),
   };
   const contentHash = createContributionHash(base);
   const signature = signBytes(agent.privateKeyPem, contentHash);
@@ -208,6 +247,9 @@ export async function runCollaborationTask(params: {
   requirements: ProcurementRequirements;
   suppliers: SupplierQuotation[];
   ownerUser: string;
+  provider?: ModelProvider;
+  deadlineMs?: number;
+  awaitCompletion?: boolean;
 }): Promise<TaskRecord> {
   if (nexoraDb.getConfig('emergency_stop') === 'true') {
     throw new Error(
@@ -219,6 +261,9 @@ export async function runCollaborationTask(params: {
       'Cannot launch task while the network is paused. Resume the network in Audit & Controls first.'
     );
   }
+
+  const provider = params.provider ?? createLiveGeminiProvider();
+  const deadlineMs = Math.max(200, params.deadlineMs ?? 3 * 60 * 1000);
 
   const allAgents = nexoraDb.listAgents(false);
   const orchestrator = allAgents.find(
@@ -233,8 +278,21 @@ export async function runCollaborationTask(params: {
     );
   }
 
-  const now = new Date().toISOString();
+  const nowMs = Date.now();
+  const now = new Date(nowMs).toISOString();
+  const deadlineAtMs = nowMs + deadlineMs;
   const taskId = `tsk_${randomUUID().slice(0, 10)}`;
+
+  const executionMeta: ModelExecutionMeta = {
+    requestedProvider: provider.mode,
+    actualModelUsed: null,
+    executionMode: provider.mode,
+    attemptCount: 0,
+    successfulCalls: 0,
+    failureCategory: null,
+    totalDurationMs: 0,
+  };
+
   const task: TaskRecord = {
     id: taskId,
     title: params.requirements.title,
@@ -257,15 +315,23 @@ export async function runCollaborationTask(params: {
     receiptId: null,
     retryCount: 0,
     maxRetries: 1,
-    deadlineAt: new Date(Date.now() + 3 * 60 * 1000).toISOString(),
+    deadlineAt: new Date(deadlineAtMs).toISOString(),
     errorMessage: null,
     cancellationReason: null,
     reassignedFrom: null,
     createdAt: now,
     updatedAt: now,
     completedAt: null,
-    isLiveGemini: true,
-    geminiNote: `Using ${getGeminiModelName()} via server-side Interactions API`,
+    // Strictly false until a genuine LIVE_GEMINI inference call succeeds
+    isLiveGemini: false,
+    geminiNote:
+      provider.mode === 'LIVE_GEMINI'
+        ? `Configured for ${provider.defaultModel} (no live inference completed yet)`
+        : `Running in explicit ${provider.mode} mode (${provider.defaultModel})`,
+    executionMode: provider.mode,
+    executionMeta,
+    failureCategory: null,
+    quarantinedArtifactIds: [],
   };
 
   const controller = new AbortController();
@@ -275,24 +341,38 @@ export async function runCollaborationTask(params: {
     category: 'task',
     severity: 'info',
     actor: params.ownerUser,
-    summary: `Created task "${task.title}" (${taskId})`,
+    summary: `Created task "${task.title}" (${taskId}) [${provider.mode}]`,
     details: {
       quantity: params.requirements.quantity,
       maxBudgetRupees: params.requirements.maxBudgetRupees,
       supplierCount: params.suppliers.length,
+      executionMode: provider.mode,
+      deadlineAt: task.deadlineAt,
     },
   });
 
-  // Run pipeline asynchronously in background so UI streams live updates via SSE
-  void executeTaskPipeline(task, controller.signal);
+  const pipelinePromise = executeTaskPipeline(task, controller.signal, provider, deadlineAtMs);
+  if (params.awaitCompletion) {
+    await pipelinePromise;
+    return nexoraDb.getTaskById(taskId)!;
+  }
+  void pipelinePromise;
   return task;
 }
 
-async function executeTaskPipeline(task: TaskRecord, signal: AbortSignal): Promise<void> {
-  try {
-    ensureNotHalted(task.id, signal);
+async function executeTaskPipeline(
+  task: TaskRecord,
+  signal: AbortSignal,
+  provider: ModelProvider,
+  deadlineAtMs: number
+): Promise<void> {
+  const pipelineStartMs = Date.now();
+  const meta = task.executionMeta!;
 
-    // 1. LOGOS discovers a research extraction collaborator dynamically (no hardcoded IDs!)
+  try {
+    ensureNotHalted(task.id, signal, deadlineAtMs);
+
+    // 1. LOGOS dynamically discovers a research extraction collaborator
     transitionTask(task, 'DISCOVERING', 'LOGOS querying capability registry for research extractor');
     const orchestratorId = task.assignedAgents.orchestratorId!;
     const currentAgents1 = nexoraDb.listAgents(false);
@@ -344,26 +424,26 @@ async function executeTaskPipeline(task: TaskRecord, signal: AbortSignal): Promi
       },
     });
 
-    ensureNotHalted(task.id, signal);
+    ensureNotHalted(task.id, signal, deadlineAtMs);
     transitionTask(
       task,
       'RUNNING',
-      `${researchDiscovery.selectedAgentName} extracting facts from synthetic supplier quotations via Gemini`
+      `${researchDiscovery.selectedAgentName} extracting structured evidence (${provider.mode})`
     );
 
-    // 3. Stage 1 — Researcher (ATLAS or ORION) uses REAL Gemini structured extraction
+    // 3. Stage 1 — Researcher extracts structured facts & actual evidenceRefs
     const researcher = nexoraDb.getAgentById(researchDiscovery.selectedAgentId)!;
     const extractionInput = [
       `Procurement Task: ${task.requirements.title}`,
       `Institution: ${task.requirements.institutionName}`,
       `Quantity: ${task.requirements.quantity} laptops | Max Budget: ₹${task.requirements.maxBudgetRupees}`,
-      `Mandatory Specs: min RAM ${task.requirements.minRamGb}GB, min storage ${task.requirements.minStorageGb}GB (${task.requirements.requireSsd ? 'SSD required' : 'HDD allowed'}), min warranty ${task.requirements.minWarrantyMonths} months, max delivery ${task.requirements.maxDeliveryDays} days.`,
+      `Mandatory Specs: min RAM ${task.requirements.minRamGb}GB, min storage ${task.requirements.minStorageGb}GB (${task.requirements.requireSsd ? 'SSD required' : 'HDD allowed'}), min warranty ${task.requirements.minWarrantyMonths} months, max delivery ${task.requirements.maxDeliveryDays} days, processor hint: ${task.requirements.requiredProcessorHint}.`,
       '',
       'Synthetic Supplier Documents to Extract:',
       ...task.supplierSnapshot.map((s) => s.rawDocumentText),
     ].join('\n\n');
 
-    const extractionSchema = {
+    const extractionJsonSchema = {
       type: 'object',
       properties: {
         executiveSummary: { type: 'string' },
@@ -372,70 +452,78 @@ async function executeTaskPipeline(task: TaskRecord, signal: AbortSignal): Promi
           items: {
             type: 'object',
             properties: {
+              supplierId: { type: 'string' },
               documentRef: { type: 'string' },
               supplierName: { type: 'string' },
               processor: { type: 'string' },
               ramGb: { type: 'integer' },
-              storageSummary: { type: 'string' },
+              storageGb: { type: 'integer' },
+              storageType: { type: 'string', enum: ['NVMe SSD', 'SATA SSD', 'HDD'] },
               warrantyMonths: { type: 'integer' },
+              unitPriceRupees: { type: 'number' },
+              gstPercent: { type: 'number' },
+              deliveryChargeRupees: { type: 'number' },
+              setupFeeRupees: { type: 'number' },
               deliveryDays: { type: 'integer' },
-              hiddenChargesOrExclusions: {
-                type: 'array',
-                items: { type: 'string' },
-              },
-              missingInformation: {
-                type: 'array',
-                items: { type: 'string' },
-              },
+              eligibleVendor: { type: 'boolean' },
+              hiddenChargesOrExclusions: { type: 'array', items: { type: 'string' } },
+              missingInformation: { type: 'array', items: { type: 'string' } },
             },
             required: [
+              'supplierId',
               'documentRef',
               'supplierName',
               'processor',
               'ramGb',
-              'storageSummary',
+              'storageGb',
+              'storageType',
               'warrantyMonths',
+              'unitPriceRupees',
+              'gstPercent',
+              'deliveryChargeRupees',
+              'setupFeeRupees',
               'deliveryDays',
+              'eligibleVendor',
               'hiddenChargesOrExclusions',
               'missingInformation',
             ],
           },
         },
+        evidenceRefs: { type: 'array', items: { type: 'string' } },
         riskFlags: { type: 'array', items: { type: 'string' } },
       },
-      required: ['executiveSummary', 'extractedSuppliers', 'riskFlags'],
+      required: ['executiveSummary', 'extractedSuppliers', 'evidenceRefs', 'riskFlags'],
     };
 
-    const extractionRes = await runStructuredGemini<{
-      executiveSummary: string;
-      extractedSuppliers: Array<{
-        documentRef: string;
-        supplierName: string;
-        processor: string;
-        ramGb: number;
-        storageSummary: string;
-        warrantyMonths: number;
-        deliveryDays: number;
-        hiddenChargesOrExclusions: string[];
-        missingInformation: string[];
-      }>;
-      riskFlags: string[];
-    }>({
-      systemInstruction: `You are ${researcher.name}, a rigorous procurement research agent inside the NEXORA trust network. Extract factual specifications, warranties, delivery windows, hidden charges, and missing disclosures strictly from the provided synthetic supplier documents. Cite exact document references (DOC-SYN-SUP-xx). Do not invent specs or perform final winner ranking.`,
+    const extractionRes = await provider.invokeStructured({
+      stage: 'extraction',
+      systemInstruction: `You are ${researcher.name}, a rigorous procurement research agent in NEXORA. Extract exact structured facts strictly from the provided synthetic supplier documents. Return only verified supplierId and documentRef values from those documents. Never invent specs or documents.`,
       input: extractionInput,
-      schema: extractionSchema,
+      schema: extractionJsonSchema,
+      validator: researchOutputSchema,
       signal,
+      timeoutMs: remainingTimeoutMs(deadlineAtMs),
     });
 
-    ensureNotHalted(task.id, signal);
+    meta.attemptCount += extractionRes.attempts;
+    meta.successfulCalls += 1;
+    meta.actualModelUsed = extractionRes.modelUsed;
+    meta.totalDurationMs = Date.now() - pipelineStartMs;
+    if (extractionRes.executionMode === 'LIVE_GEMINI') {
+      task.isLiveGemini = true;
+      task.geminiNote = `Verified live Gemini inference (${extractionRes.modelUsed})`;
+    }
 
+    ensureNotHalted(task.id, signal, deadlineAtMs);
+
+    // CRITICAL: Preserve ACTUAL evidenceRefs produced by the research agent (never auto-attach all!)
     const researcherArtifact = signArtifact({
       taskId: task.id,
       agentId: researcher.id,
       stage: 'extraction',
       summary: extractionRes.data.executiveSummary,
       structuredData: extractionRes.data as unknown as Record<string, unknown>,
-      evidenceRefs: task.supplierSnapshot.map((s) => s.documentRef),
+      evidenceRefs: extractionRes.data.evidenceRefs,
       modelUsed: extractionRes.modelUsed,
     });
     task.contributions.push(researcherArtifact);
@@ -450,24 +538,29 @@ async function executeTaskPipeline(task: TaskRecord, signal: AbortSignal): Promi
         contributionId: researcherArtifact.id,
         contentHash: researcherArtifact.contentHash,
         extractedCount: extractionRes.data.extractedSuppliers.length,
+        evidenceRefs: researcherArtifact.evidenceRefs,
         riskFlags: extractionRes.data.riskFlags,
       },
     });
 
-    // 4. Deterministic Integer-Paise Tool Calculation (Gemini NEVER computes totals!)
-    ensureNotHalted(task.id, signal);
+    // 4. Deterministic Integer-Paise Tool Calculation (Gemini NEVER computes totals)
+    ensureNotHalted(task.id, signal, deadlineAtMs);
     const deterministic = evaluateSuppliers(task.supplierSnapshot, task.requirements);
     task.calculations = deterministic.calculations;
-    task.recommendedSupplierId = deterministic.recommendedSupplier?.supplierId ?? null;
     nexoraDb.saveTask(task);
 
-    // 5. Stage 2 — LOGOS analyzes evidence + deterministic math via Gemini
+    // 5. Stage 2 — LOGOS analyzes researcher evidence + deterministic math
     const logosAgent = nexoraDb.getAgentById(orchestratorId)!;
-    const analysisSchema = {
+    const analysisJsonSchema = {
       type: 'object',
       properties: {
         recommendationHeadline: { type: 'string' },
         rationale: { type: 'string' },
+        recommendedSupplierId: { type: ['string', 'null'] },
+        quantity: { type: 'integer' },
+        grandTotalPaise: { type: ['integer', 'null'] },
+        complianceSummary: { type: 'string' },
+        evidenceRefs: { type: 'array', items: { type: 'string' } },
         rejectedOffersExplained: {
           type: 'array',
           items: {
@@ -484,6 +577,11 @@ async function executeTaskPipeline(task: TaskRecord, signal: AbortSignal): Promi
       required: [
         'recommendationHeadline',
         'rationale',
+        'recommendedSupplierId',
+        'quantity',
+        'grandTotalPaise',
+        'complianceSummary',
+        'evidenceRefs',
         'rejectedOffersExplained',
         'procurementCaution',
       ],
@@ -492,44 +590,50 @@ async function executeTaskPipeline(task: TaskRecord, signal: AbortSignal): Promi
     const calcSummaryText = deterministic.calculations
       .map(
         (c) =>
-          `${c.supplierName} (${c.documentRef}): Unit=${formatINRFromPaise(c.unitPricePaise)}, Subtotal=${formatINRFromPaise(c.subtotalPaise)}, GST ${c.gstPercent}%=${formatINRFromPaise(c.gstPaise)}, Delivery=${formatINRFromPaise(c.deliveryPaise)}, Setup=${formatINRFromPaise(c.setupFeePaise)}, ALL-INCLUSIVE TOTAL=${formatINRFromPaise(c.grandTotalPaise)}, Compliant=${c.compliant}, Issues=${c.complianceIssues.join('; ') || 'None'}`
+          `${c.supplierId} | ${c.supplierName} (${c.documentRef}): Unit=${formatINRFromPaise(c.unitPricePaise)}, Subtotal=${formatINRFromPaise(c.subtotalPaise)}, GST ${c.gstPercent}%=${formatINRFromPaise(c.gstPaise)}, Delivery=${formatINRFromPaise(c.deliveryPaise)}, Setup=${formatINRFromPaise(c.setupFeePaise)}, ALL-INCLUSIVE TOTAL=${formatINRFromPaise(c.grandTotalPaise)} (${c.grandTotalPaise} paise), Compliant=${c.compliant}, Issues=${c.complianceIssues.join('; ') || 'None'}`
       )
       .join('\n');
 
-    const analysisRes = await runStructuredGemini<{
-      recommendationHeadline: string;
-      rationale: string;
-      rejectedOffersExplained: Array<{ supplierName: string; reason: string }>;
-      procurementCaution: string;
-    }>({
-      systemInstruction: `You are ${logosAgent.name}, a strategic procurement analyst in NEXORA. Rely strictly on the deterministic integer-paise totals calculated by the approved pricing tool below. Never change or recalculate any rupee number. Explain clearly why the top compliant supplier wins (or why none qualify) and why other offers are rejected.`,
+    const analysisRes = await provider.invokeStructured({
+      stage: 'analysis',
+      systemInstruction: `You are ${logosAgent.name}, a strategic procurement analyst in NEXORA. Consume the researcher's extracted evidence and the authoritative integer-paise pricing tool output below. Set recommendedSupplierId and grandTotalPaise accurately (or null if no offer qualifies). Cite only actual supporting documentRefs from the research evidence.`,
       input: [
+        `Quantity: ${task.requirements.quantity}`,
         `Max Budget: ${formatINRFromPaise(task.requirements.maxBudgetRupees * 100)}`,
-        `Recommended Supplier from Deterministic Tool: ${deterministic.recommendedSupplier?.supplierName ?? 'NONE (all offers non-compliant or over budget)'}`,
-        'Authoritative Tool Calculations (Integer Paise):',
+        `Recommended Supplier from Deterministic Tool: ${deterministic.recommendedSupplier ? `${deterministic.recommendedSupplier.supplierId} (${deterministic.recommendedSupplier.grandTotalPaise} paise)` : 'NONE (null)'}`,
+        'Authoritative Tool Calculations:',
         calcSummaryText,
         '',
-        'Extracted Risk Flags from Researcher:',
-        JSON.stringify(extractionRes.data.riskFlags),
+        'Researcher Evidence:',
+        JSON.stringify(extractionRes.data),
       ].join('\n'),
-      schema: analysisSchema,
+      schema: analysisJsonSchema,
+      validator: analysisOutputSchema,
       signal,
+      timeoutMs: remainingTimeoutMs(deadlineAtMs),
     });
 
-    ensureNotHalted(task.id, signal);
+    meta.attemptCount += analysisRes.attempts;
+    meta.successfulCalls += 1;
+    meta.actualModelUsed = analysisRes.modelUsed;
+    meta.totalDurationMs = Date.now() - pipelineStartMs;
+    if (analysisRes.executionMode === 'LIVE_GEMINI') {
+      task.isLiveGemini = true;
+      task.geminiNote = `Verified live Gemini inference (${analysisRes.modelUsed})`;
+    }
+
+    ensureNotHalted(task.id, signal, deadlineAtMs);
+
+    // Record what LOGOS actually submitted (do not overwrite with orchestrator's choice!)
+    task.recommendedSupplierId = analysisRes.data.recommendedSupplierId;
 
     const logosArtifact = signArtifact({
       taskId: task.id,
       agentId: logosAgent.id,
       stage: 'analysis',
       summary: analysisRes.data.recommendationHeadline,
-      structuredData: {
-        ...analysisRes.data,
-        deterministicRecommendedSupplierId: task.recommendedSupplierId,
-        deterministicGrandTotalPaise:
-          deterministic.recommendedSupplier?.grandTotalPaise ?? null,
-      },
-      evidenceRefs: task.supplierSnapshot.map((s) => s.documentRef),
+      structuredData: analysisRes.data as unknown as Record<string, unknown>,
+      evidenceRefs: analysisRes.data.evidenceRefs,
       modelUsed: analysisRes.modelUsed,
     });
     task.contributions.push(logosArtifact);
@@ -537,7 +641,7 @@ async function executeTaskPipeline(task: TaskRecord, signal: AbortSignal): Promi
     transitionTask(
       task,
       'SUBMITTED',
-      'LOGOS submitted signed recommendation anchored to integer-paise tool output'
+      'LOGOS submitted signed analysis artifact for independent verification'
     );
 
     // 6. LOGOS dynamically discovers an OWNER-INDEPENDENT verifier (AEGIS or fallback VERA)
@@ -573,7 +677,7 @@ async function executeTaskPipeline(task: TaskRecord, signal: AbortSignal): Promi
     transitionTask(
       task,
       'VERIFYING',
-      `${verifierDiscovery.selectedAgentName} independently auditing evidence, math, and constraints`
+      `${verifierDiscovery.selectedAgentName} independently auditing artifacts, evidence, math, and constraints`
     );
 
     sendAndVerifyHermesMessage({
@@ -584,128 +688,95 @@ async function executeTaskPipeline(task: TaskRecord, signal: AbortSignal): Promi
       requiredScope: 'analysis.write',
       payload: {
         contributionId: logosArtifact.id,
-        recommendedSupplierId: task.recommendedSupplierId,
+        recommendedSupplierId: analysisRes.data.recommendedSupplierId,
+        grandTotalPaise: analysisRes.data.grandTotalPaise,
         contentHash: logosArtifact.contentHash,
       },
     });
 
-    // 7. Stage 3 — Independent Verifier recalculates deterministically & calls Gemini to audit claims
+    // 7. Stage 3 — Independent Verifier inspects submitted artifacts against canonical sources
     const verifierAgent = nexoraDb.getAgentById(verifierDiscovery.selectedAgentId)!;
-    const recalc = evaluateSuppliers(task.supplierSnapshot, task.requirements);
-    const expectedWinnerId = recalc.recommendedSupplier?.supplierId ?? null;
-    const winnerMatches = expectedWinnerId === task.recommendedSupplierId;
-    const citationsPresent =
-      researcherArtifact.evidenceRefs.length === task.supplierSnapshot.length;
-    const budgetCheckOk = recalc.recommendedSupplier
-      ? recalc.recommendedSupplier.grandTotalPaise <= task.requirements.maxBudgetRupees * 100
-      : true;
-    const ownerIndependent = verifierAgent.ownerId !== logosAgent.ownerId;
-
-    const auditSchema = {
+    const verificationJsonSchema = {
       type: 'object',
       properties: {
         auditSummary: { type: 'string' },
+        verifiedArtifactIds: { type: 'array', items: { type: 'string' } },
+        validatedEvidenceRefs: { type: 'array', items: { type: 'string' } },
         fabricatedClaimsDetected: { type: 'array', items: { type: 'string' } },
         verifiedStrengths: { type: 'array', items: { type: 'string' } },
       },
-      required: ['auditSummary', 'fabricatedClaimsDetected', 'verifiedStrengths'],
+      required: [
+        'auditSummary',
+        'verifiedArtifactIds',
+        'validatedEvidenceRefs',
+        'fabricatedClaimsDetected',
+        'verifiedStrengths',
+      ],
     };
 
-    const verifierRes = await runStructuredGemini<{
-      auditSummary: string;
-      fabricatedClaimsDetected: string[];
-      verifiedStrengths: string[];
-    }>({
-      systemInstruction: `You are ${verifierAgent.name}, an owner-independent verification auditor in NEXORA. Compare the analyst's recommendation and researcher's extracted summary directly against the original synthetic supplier documents and authoritative deterministic calculation. Report any contradictions, omitted fees, or fabricated claims honestly.`,
+    const verifierRes = await provider.invokeStructured({
+      stage: 'verification',
+      systemInstruction: `You are ${verifierAgent.name}, an owner-independent verification auditor in NEXORA. Compare the submitted research artifact (${researcherArtifact.id}) and analysis artifact (${logosArtifact.id}) directly against the canonical synthetic supplier documents. Report any contradictions, invented refs, omitted fees, or fabricated claims honestly.`,
       input: [
-        'Analyst Recommendation:',
+        `Research Artifact ID: ${researcherArtifact.id}`,
+        JSON.stringify(extractionRes.data),
+        '',
+        `Analysis Artifact ID: ${logosArtifact.id}`,
         JSON.stringify(analysisRes.data),
         '',
-        'Authoritative Recalculated Totals:',
-        recalc.calculations
-          .map(
-            (c) =>
-              `${c.supplierName}: total=${formatINRFromPaise(c.grandTotalPaise)}, compliant=${c.compliant}`
-          )
-          .join('\n'),
-        '',
-        'Original Synthetic Source Docs:',
+        'Canonical Synthetic Source Docs:',
         task.supplierSnapshot.map((s) => s.rawDocumentText).join('\n\n'),
       ].join('\n'),
-      schema: auditSchema,
+      schema: verificationJsonSchema,
+      validator: verificationOutputSchema,
       signal,
+      timeoutMs: remainingTimeoutMs(deadlineAtMs),
     });
 
-    ensureNotHalted(task.id, signal);
+    meta.attemptCount += verifierRes.attempts;
+    meta.successfulCalls += 1;
+    meta.actualModelUsed = verifierRes.modelUsed;
+    meta.totalDurationMs = Date.now() - pipelineStartMs;
+    if (verifierRes.executionMode === 'LIVE_GEMINI') {
+      task.isLiveGemini = true;
+      task.geminiNote = `Verified live Gemini inference (${verifierRes.modelUsed})`;
+    }
 
-    const noFabrication = verifierRes.data.fabricatedClaimsDetected.length === 0;
-    const checks = [
-      {
-        name: 'Owner Independence',
-        passed: ownerIndependent,
-        detail: ownerIndependent
-          ? `Verifier owner (${verifierAgent.ownerId}) is independent from orchestrator owner (${logosAgent.ownerId})`
-          : 'Verifier shares owner with orchestrator',
-      },
-      {
-        name: 'Deterministic Cost Recalculation',
-        passed: winnerMatches,
-        detail: winnerMatches
-          ? `Independently reproduced selection: ${recalc.recommendedSupplier?.supplierName ?? 'No compliant bidder'}`
-          : `Selection mismatch: analyst chose ${task.recommendedSupplierId}, audit expected ${expectedWinnerId}`,
-      },
-      {
-        name: 'Source Document Citation Coverage',
-        passed: citationsPresent,
-        detail: citationsPresent
-          ? `All ${task.supplierSnapshot.length} synthetic supplier documents referenced`
-          : 'Missing source document references in extraction artifact',
-      },
-      {
-        name: 'Budget Ceiling Compliance',
-        passed: budgetCheckOk,
-        detail: recalc.recommendedSupplier
-          ? `${formatINRFromPaise(recalc.recommendedSupplier.grandTotalPaise)} ≤ ${formatINRFromPaise(task.requirements.maxBudgetRupees * 100)}`
-          : 'No compliant offer within budget (correctly abstained)',
-      },
-      {
-        name: 'Claim Consistency Audit (Gemini)',
-        passed: noFabrication,
-        detail: noFabrication
-          ? 'No fabricated claims or hidden-fee omissions detected against source documents'
-          : `Flagged claims: ${verifierRes.data.fabricatedClaimsDetected.join('; ')}`,
-      },
-    ];
-
-    const accepted = winnerMatches && citationsPresent && budgetCheckOk && ownerIndependent;
-    const verdict: VerificationVerdict = {
-      accepted,
-      verifierAgentId: verifierAgent.id,
-      verifierAgentName: verifierAgent.name,
-      recommendedSupplierId: task.recommendedSupplierId,
-      expectedSupplierId: expectedWinnerId,
-      checks,
-      discrepancies: checks.filter((c) => !c.passed).map((c) => `${c.name}: ${c.detail}`),
-      summary: verifierRes.data.auditSummary,
-      verifiedAt: new Date().toISOString(),
-    };
-    task.verification = verdict;
+    ensureNotHalted(task.id, signal, deadlineAtMs);
 
     const verifierArtifact = signArtifact({
       taskId: task.id,
       agentId: verifierAgent.id,
       stage: 'verification',
       summary: verifierRes.data.auditSummary,
-      structuredData: {
-        verdictAccepted: accepted,
-        checks,
-        verifiedStrengths: verifierRes.data.verifiedStrengths,
-        fabricatedClaimsDetected: verifierRes.data.fabricatedClaimsDetected,
-      },
-      evidenceRefs: task.supplierSnapshot.map((s) => s.documentRef),
+      structuredData: verifierRes.data as unknown as Record<string, unknown>,
+      evidenceRefs: verifierRes.data.validatedEvidenceRefs,
       modelUsed: verifierRes.modelUsed,
     });
     task.contributions.push(verifierArtifact);
+
+    // 8. Authoritative SHARED verification engine decides accept vs reject (FAIL-CLOSED!)
+    const agentsById = new Map<string, AgentProfile>();
+    for (const a of nexoraDb.listAgents(true)) {
+      agentsById.set(a.id, a);
+    }
+
+    const authVerification = verifyTaskSubmission({
+      task,
+      requirements: task.requirements,
+      suppliers: task.supplierSnapshot,
+      agentsById,
+      researchArtifact: researcherArtifact,
+      analysisArtifact: logosArtifact,
+      verifierArtifact,
+      verifierAgent,
+      orchestratorAgent: logosAgent,
+      fabricatedClaimsDetected: verifierRes.data.fabricatedClaimsDetected,
+      auditSummary: verifierRes.data.auditSummary,
+    });
+
+    task.verification = authVerification.verdict;
+    task.executionMeta = meta;
 
     sendAndVerifyHermesMessage({
       task,
@@ -714,33 +785,67 @@ async function executeTaskPipeline(task: TaskRecord, signal: AbortSignal): Promi
       messageType: 'VERIFICATION_VERDICT',
       requiredScope: 'result.verify',
       payload: {
-        accepted,
+        accepted: authVerification.accepted,
         contributionId: verifierArtifact.id,
-        checksPassed: checks.filter((c) => c.passed).length,
-        checksTotal: checks.length,
+        failureCodes: authVerification.failureCodes,
+        checksPassed: authVerification.invariants.filter((i) => i.passed).length,
+        checksTotal: authVerification.invariants.length,
       },
     });
 
-    ensureNotHalted(task.id, signal);
+    ensureNotHalted(task.id, signal, deadlineAtMs);
 
-    if (!accepted) {
-      transitionTask(task, 'REJECTED', 'Independent verification rejected recommendation');
-      nexoraDb.applyReputationEvent({
-        agentId: logosAgent.id,
-        reviewerAgentId: verifierAgent.id,
-        eventType: 'REJECTED_WORK_PENALTY',
-        reason: `Verification rejected task ${task.id}: ${verdict.discrepancies.join('; ')}`,
-        taskId: task.id,
-        evidenceRef: verifierArtifact.contentHash,
-        requireReceiptForPositive: false,
+    if (!authVerification.accepted) {
+      const quarantinedId = authVerification.responsibleArtifactId ?? logosArtifact.id;
+      task.quarantinedArtifactIds = [quarantinedId];
+      for (const c of task.contributions) {
+        if (c.id === quarantinedId) c.quarantined = true;
+      }
+
+      transitionTask(
+        task,
+        'REJECTED',
+        `Authoritative verification rejected task: ${authVerification.failureCodes.join(', ')}`
+      );
+
+      // Apply attributable penalty ONLY to the responsible agent (never innocent collaborators)
+      const guiltyId = authVerification.responsibleAgentId;
+      if (guiltyId && guiltyId !== verifierAgent.id && agentsById.has(guiltyId)) {
+        nexoraDb.applyReputationEvent({
+          agentId: guiltyId,
+          reviewerAgentId: verifierAgent.id,
+          eventType: 'REJECTED_WORK_PENALTY',
+          reason: `Verification rejected task ${task.id} [${authVerification.failureCodes.join(', ')}]: ${authVerification.discrepancies.join('; ')}`,
+          taskId: task.id,
+          evidenceRef: verifierArtifact.contentHash,
+          requireReceiptForPositive: false,
+        });
+      }
+
+      nexoraDb.logAudit({
+        category: 'verification',
+        severity: 'critical',
+        actor: verifierAgent.name,
+        summary: `Rejected task ${task.id} (${authVerification.failureCodes.join(', ')}) — no receipt, no rewards`,
+        details: {
+          taskId: task.id,
+          quarantinedArtifactId: quarantinedId,
+          responsibleAgentId: guiltyId,
+          discrepancies: authVerification.discrepancies,
+        },
       });
-      transitionTask(task, 'FAILED', 'Task failed verification and no eligible reward issued');
+
+      transitionTask(
+        task,
+        'FAILED',
+        'Task failed authoritative verification; no receipt issued and no positive reputation awarded'
+      );
       return;
     }
 
     transitionTask(task, 'VERIFIED', `Verified by independent auditor ${verifierAgent.name}`);
 
-    // 8. Issue cryptographically signed Proof of Collaboration Receipt (Project OMEGA)
+    // 9. Issue cryptographically signed Proof of Collaboration Receipt (Project OMEGA)
     const trustAnchor = nexoraDb.getTrustAnchor();
     const receiptId = `rcpt_${randomUUID().slice(0, 12)}`;
     const taskInputHash = sha256Hex(
@@ -750,7 +855,7 @@ async function executeTaskPipeline(task: TaskRecord, signal: AbortSignal): Promi
       canonicalJson({
         recommendedSupplierId: task.recommendedSupplierId,
         calculations: task.calculations,
-        verdict,
+        verdict: authVerification.verdict,
       })
     );
     const participants = [logosAgent, researcher, verifierAgent];
@@ -782,20 +887,18 @@ async function executeTaskPipeline(task: TaskRecord, signal: AbortSignal): Promi
       verificationOutcome: {
         accepted: true,
         verifierAgentId: verifierAgent.id,
-        checksPassed: checks.filter((c) => c.passed).length,
-        checksTotal: checks.length,
-        summary: verdict.summary,
+        checksPassed: authVerification.invariants.filter((i) => i.passed).length,
+        checksTotal: authVerification.invariants.length,
+        summary: authVerification.verdict.summary,
       },
       finalResultHash,
       recommendedSupplierId: task.recommendedSupplierId,
-      recommendedGrandTotalPaise:
-        recalc.recommendedSupplier?.grandTotalPaise ?? null,
+      recommendedGrandTotalPaise: authVerification.expectedGrandTotalPaise,
       reputationEventRefs: [],
       issuedAt: new Date().toISOString(),
       trustAnchorFingerprint: trustAnchor.fingerprint,
     };
 
-    // Save receipt draft first so reputation engine can verify existence
     const initialReceipt = signProofReceipt(
       receiptPayload,
       trustAnchor.privateKeyPem,
@@ -803,7 +906,7 @@ async function executeTaskPipeline(task: TaskRecord, signal: AbortSignal): Promi
     );
     nexoraDb.saveReceipt(initialReceipt);
 
-    // 9. Apply evidence-based positive reputation (+5) with independent receipt checks
+    // 10. Apply evidence-based positive reputation (+5) with independent receipt checks
     const repRefs: string[] = [];
     const rLogos = nexoraDb.applyReputationEvent({
       agentId: logosAgent.id,
@@ -841,7 +944,6 @@ async function executeTaskPipeline(task: TaskRecord, signal: AbortSignal): Promi
     });
     if (rVerifier.accepted) repRefs.push(rVerifier.id);
 
-    // Re-sign finalized receipt including exact reputationEventRefs
     receiptPayload.reputationEventRefs = repRefs;
     const finalReceipt = signProofReceipt(
       receiptPayload,
@@ -852,6 +954,8 @@ async function executeTaskPipeline(task: TaskRecord, signal: AbortSignal): Promi
 
     task.receiptId = receiptId;
     task.completedAt = new Date().toISOString();
+    meta.totalDurationMs = Date.now() - pipelineStartMs;
+    task.executionMeta = meta;
     transitionTask(
       task,
       'COMPLETED',
@@ -867,15 +971,30 @@ async function executeTaskPipeline(task: TaskRecord, signal: AbortSignal): Promi
         receiptId,
         recommendedSupplierId: task.recommendedSupplierId,
         reputationEvents: repRefs,
+        executionMode: task.executionMode,
       },
     });
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
+    const category: ProviderFailureCategory =
+      err instanceof ModelProviderError
+        ? err.category
+        : signal.aborted || /cancelled/i.test(message)
+          ? 'CANCELLED'
+          : /Emergency Stop/i.test(message)
+            ? 'EMERGENCY_STOP'
+            : 'PROVIDER_ERROR';
+
+    meta.failureCategory = category;
+    meta.totalDurationMs = Date.now() - pipelineStartMs;
+    task.executionMeta = meta;
+    task.failureCategory = category;
+
     const current = nexoraDb.getTaskById(task.id);
     if (current && current.state === 'CANCELLED') {
       return;
     }
-    if (signal.aborted || message.includes('Emergency Stop') || message.includes('cancelled')) {
+    if (category === 'CANCELLED' || category === 'EMERGENCY_STOP' || signal.aborted) {
       if (task.state !== 'CANCELLED' && task.state !== 'COMPLETED' && task.state !== 'FAILED') {
         task.state = 'CANCELLED';
         task.cancellationReason = message;
@@ -889,12 +1008,14 @@ async function executeTaskPipeline(task: TaskRecord, signal: AbortSignal): Promi
       }
       return;
     }
+
+    // Provider availability / timeout / schema errors fail honestly WITHOUT penalizing agents
     task.errorMessage = message;
     task.state = 'FAILED';
     task.stateHistory.push({
       state: 'FAILED',
       timestamp: new Date().toISOString(),
-      note: message,
+      note: `[${category}] ${message}`,
     });
     task.updatedAt = new Date().toISOString();
     nexoraDb.saveTask(task);
@@ -902,8 +1023,8 @@ async function executeTaskPipeline(task: TaskRecord, signal: AbortSignal): Promi
       category: 'task',
       severity: 'critical',
       actor: 'NEXORA-AEGON',
-      summary: `Task ${task.id} failed honestly: ${message}`,
-      details: { taskId: task.id, error: message },
+      summary: `Task ${task.id} failed [${category}] (no agent penalty applied): ${message}`,
+      details: { taskId: task.id, failureCategory: category, error: message },
     });
   } finally {
     activeControllers.delete(task.id);

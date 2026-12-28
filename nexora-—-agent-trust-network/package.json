@@ -8,7 +8,7 @@
     "build": "vite build",
     "start": "node --import tsx server.ts",
     "preview": "vite preview",
-    "test": "node --import tsx --test src/shared/domain.test.ts src/server/crypto.test.ts src/server/phase01.test.ts",
+    "test": "node --import tsx --test src/shared/domain.test.ts src/server/crypto.test.ts src/server/phase01.test.ts src/server/phase02.test.ts",
     "clean": "node -e \"const fs=require('node:fs'); for (const p of ['dist','server.js','data']) fs.rmSync(p,{recursive:true,force:true});\"",
     "lint": "tsc --noEmit"
   },

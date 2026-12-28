@@ -235,6 +235,42 @@ export interface ContributionArtifact {
   quarantined?: boolean;
 }
 
+export type ExecutionMode = 'LIVE_GEMINI' | 'DETERMINISTIC_TEST';
+
+export type ProviderFailureCategory =
+  | 'MISSING_API_KEY'
+  | 'MODEL_UNAVAILABLE'
+  | 'INVALID_JSON'
+  | 'SCHEMA_INVALID'
+  | 'RATE_LIMIT'
+  | 'TIMEOUT'
+  | 'PROVIDER_ERROR'
+  | 'CANCELLED'
+  | 'EMERGENCY_STOP';
+
+export interface ModelExecutionMeta {
+  requestedProvider: ExecutionMode;
+  actualModelUsed: string | null;
+  executionMode: ExecutionMode;
+  attemptCount: number;
+  successfulCalls: number;
+  failureCategory: ProviderFailureCategory | null;
+  totalDurationMs: number;
+}
+
+export interface VerificationInvariantResult {
+  id: string;
+  name: string;
+  passed: boolean;
+  code: string;
+  detail: string;
+  responsibleAgentId?: string | null;
+  responsibleArtifactId?: string | null;
+  expectedValue?: unknown;
+  submittedValue?: unknown;
+  evidenceRefs?: string[];
+}
+
 export interface VerificationVerdict {
   accepted: boolean;
   verifierAgentId: string;
@@ -246,6 +282,10 @@ export interface VerificationVerdict {
     passed: boolean;
     detail: string;
   }>;
+  invariants?: VerificationInvariantResult[];
+  failureCodes?: string[];
+  responsibleAgentId?: string | null;
+  responsibleArtifactId?: string | null;
   discrepancies: string[];
   summary: string;
   verifiedAt: string;
@@ -282,6 +322,10 @@ export interface TaskRecord {
   completedAt: string | null;
   isLiveGemini: boolean;
   geminiNote: string | null;
+  executionMode?: ExecutionMode;
+  executionMeta?: ModelExecutionMeta;
+  failureCategory?: ProviderFailureCategory | null;
+  quarantinedArtifactIds?: string[];
 }
 
 export interface ReputationEvent {

@@ -68,6 +68,144 @@ export function formatINRFromRupees(rupees: number): string {
 }
 
 /**
+ * Renders canonical synthetic quotation text directly from the typed supplier record.
+ * Establishes a single authoritative source representation to prevent structured/text drift.
+ */
+export function renderCanonicalQuotationText(s: Omit<SupplierQuotation, 'rawDocumentText'>): string {
+  const pricingLine = s.advertisedPriceExcludesCharges
+    ? `Advertised Price: ₹${s.unitPriceRupees.toLocaleString('en-IN')} per unit (excludes statutory taxes & charges).`
+    : `Unit Price: ₹${s.unitPriceRupees.toLocaleString('en-IN')} per unit.`;
+  const setupText = s.setupFeeRupees > 0
+    ? `Setup/provisioning fee: ₹${s.setupFeeRupees.toLocaleString('en-IN')} flat.`
+    : `Setup/provisioning fee: ₹0.`;
+  return `[SYNTHETIC QUOTATION — ${s.documentRef}]
+Vendor: ${s.supplierName} (Fictional Test Vendor)
+Supplier ID: ${s.id}
+Product: ${s.modelName}
+Processor: ${s.processor} | RAM: ${s.ramGb} GB | Storage: ${s.storageGb} GB ${s.storageType}
+Warranty: ${s.warrantyMonths} months
+${pricingLine}
+GST: ${s.gstPercent}%
+Delivery Charge: ₹${s.deliveryChargeRupees.toLocaleString('en-IN')}
+${setupText}
+Delivery Timeline: ${s.deliveryDays} calendar days from PO.
+Eligible Vendor: ${s.eligibleVendor ? 'Yes' : 'No'}
+Note: Synthetic record — do not contact or pay.`;
+}
+
+/**
+ * Detects contradictions between structured supplier fields and raw quotation text.
+ * Never silently chooses between conflicting values.
+ */
+export function detectSupplierSourceContradictions(s: SupplierQuotation): string[] {
+  const issues: string[] = [];
+  const text = s.rawDocumentText ?? '';
+  if (!text.trim()) {
+    issues.push(`${s.id}: rawDocumentText is empty`);
+    return issues;
+  }
+
+  if (!text.includes(s.documentRef)) {
+    issues.push(`${s.id}: rawDocumentText does not contain documentRef "${s.documentRef}"`);
+  }
+
+  const ramMatch = text.match(/RAM:\s*(\d+)\s*GB/i);
+  if (ramMatch && Number(ramMatch[1]) !== s.ramGb) {
+    issues.push(`${s.id}: RAM mismatch (structured=${s.ramGb}GB, document=${ramMatch[1]}GB)`);
+  }
+
+  const storageMatch = text.match(/Storage:\s*(\d+)\s*GB/i);
+  if (storageMatch && Number(storageMatch[1]) !== s.storageGb) {
+    issues.push(
+      `${s.id}: Storage capacity mismatch (structured=${s.storageGb}GB, document=${storageMatch[1]}GB)`
+    );
+  }
+
+  const hasHddInText = /\bHDD\b/i.test(text);
+  const hasNvmeInText = /\bNVMe\s+SSD\b/i.test(text);
+  const hasSataInText = /\bSATA\s+SSD\b/i.test(text);
+  if (s.storageType === 'HDD' && (hasNvmeInText || hasSataInText) && !hasHddInText) {
+    issues.push(`${s.id}: Storage type mismatch (structured=HDD, document mentions SSD)`);
+  } else if (s.storageType !== 'HDD' && hasHddInText && !hasNvmeInText && !hasSataInText) {
+    issues.push(`${s.id}: Storage type mismatch (structured=${s.storageType}, document mentions HDD)`);
+  }
+
+  const warrantyMatch = text.match(/Warranty:\s*(\d+)\s*months?/i);
+  if (warrantyMatch && Number(warrantyMatch[1]) !== s.warrantyMonths) {
+    issues.push(
+      `${s.id}: Warranty mismatch (structured=${s.warrantyMonths}m, document=${warrantyMatch[1]}m)`
+    );
+  }
+
+  const deliveryMatch = text.match(/Delivery\s+Timeline:\s*(\d+)\s*(?:calendar\s*)?days?/i);
+  if (deliveryMatch && Number(deliveryMatch[1]) !== s.deliveryDays) {
+    issues.push(
+      `${s.id}: Delivery timeline mismatch (structured=${s.deliveryDays}d, document=${deliveryMatch[1]}d)`
+    );
+  }
+
+  const gstMatch = text.match(/GST(?:\s+at)?\s*:?\s*(\d+(?:\.\d+)?)\s*%/i);
+  if (gstMatch && Number(gstMatch[1]) !== s.gstPercent) {
+    issues.push(
+      `${s.id}: GST mismatch (structured=${s.gstPercent}%, document=${gstMatch[1]}%)`
+    );
+  }
+
+  return issues;
+}
+
+/**
+ * Deterministic, bounded processor eligibility policy for the synthetic fixture set.
+ * Explicitly NOT a universal CPU benchmark or equivalence engine.
+ */
+export function evaluateProcessorPolicy(
+  processor: string,
+  requiredProcessorHint: string
+): { matched: boolean; enforced: boolean; note: string } {
+  const hint = requiredProcessorHint.trim().toLowerCase();
+  if (!hint) {
+    return { matched: true, enforced: false, note: 'No processor requirement specified.' };
+  }
+
+  const proc = processor.trim().toLowerCase();
+  const requiresMidTier =
+    hint.includes('i5') || hint.includes('ryzen 5') || hint.includes('i7') || hint.includes('ryzen 7');
+
+  if (!requiresMidTier) {
+    return {
+      matched: true,
+      enforced: false,
+      note: `Processor hint "${requiredProcessorHint}" is advisory (outside bounded synthetic tier policy).`,
+    };
+  }
+
+  const meetsMidTier =
+    /\bcore\s+i[579]\b/.test(proc) ||
+    /\bryzen\s+[579]\b/.test(proc) ||
+    /\bm[1-4]\b/.test(proc);
+
+  const clearlyBelowTier =
+    /\bcore\s+i3\b/.test(proc) ||
+    /\bryzen\s+3\b/.test(proc) ||
+    /\bceleron\b/.test(proc) ||
+    /\bpentium\b/.test(proc);
+
+  if (clearlyBelowTier || !meetsMidTier) {
+    return {
+      matched: false,
+      enforced: true,
+      note: `Processor "${processor}" does not satisfy synthetic fixture tier requirement "${requiredProcessorHint}".`,
+    };
+  }
+
+  return {
+    matched: true,
+    enforced: true,
+    note: `Processor "${processor}" satisfies synthetic fixture tier policy ("${requiredProcessorHint}").`,
+  };
+}
+
+/**
  * Explicit deterministic calculation for a single supplier quotation using integer paise.
  * Gemini is never trusted for arithmetic; this function is the single source of truth.
  */
@@ -75,6 +213,25 @@ export function calculateQuoteCostPaise(
   quote: SupplierQuotation,
   req: ProcurementRequirements
 ): SupplierCostCalculation {
+  if (!Number.isInteger(req.quantity) || req.quantity <= 0) {
+    throw new Error(`Invalid procurement quantity: ${req.quantity}`);
+  }
+  if (!Number.isFinite(req.maxBudgetRupees) || req.maxBudgetRupees <= 0) {
+    throw new Error(`Invalid max budget: ${req.maxBudgetRupees}`);
+  }
+  if (!Number.isFinite(quote.unitPriceRupees) || quote.unitPriceRupees < 0) {
+    throw new Error(`Invalid unit price for ${quote.id}: ${quote.unitPriceRupees}`);
+  }
+  if (!Number.isFinite(quote.gstPercent) || quote.gstPercent < 0 || quote.gstPercent > 100) {
+    throw new Error(`Invalid GST percent for ${quote.id}: ${quote.gstPercent}`);
+  }
+  if (!Number.isFinite(quote.deliveryChargeRupees) || quote.deliveryChargeRupees < 0) {
+    throw new Error(`Invalid delivery charge for ${quote.id}: ${quote.deliveryChargeRupees}`);
+  }
+  if (!Number.isFinite(quote.setupFeeRupees) || quote.setupFeeRupees < 0) {
+    throw new Error(`Invalid setup fee for ${quote.id}: ${quote.setupFeeRupees}`);
+  }
+
   const unitPricePaise = rupeesToPaise(quote.unitPriceRupees);
   const subtotalPaise = unitPricePaise * req.quantity;
   const gstPaise = Math.round((subtotalPaise * quote.gstPercent) / 100);
@@ -105,6 +262,10 @@ export function calculateQuoteCostPaise(
     complianceIssues.push(
       `Delivery ${quote.deliveryDays} days exceeds maximum ${req.maxDeliveryDays} days`
     );
+  }
+  const procPolicy = evaluateProcessorPolicy(quote.processor, req.requiredProcessorHint);
+  if (procPolicy.enforced && !procPolicy.matched) {
+    complianceIssues.push(procPolicy.note);
   }
   const withinBudget = grandTotalPaise <= maxBudgetPaise;
   if (!withinBudget) {

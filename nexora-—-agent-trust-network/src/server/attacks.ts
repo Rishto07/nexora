@@ -17,6 +17,9 @@ import {
   DEFAULT_PROCUREMENT_REQUIREMENTS,
   DEFAULT_SUPPLIER_QUOTATIONS,
 } from './fixtures';
+import { signArtifact } from './orchestrator';
+import { verifyTaskSubmission } from './verification';
+import type { AgentProfile, TaskRecord } from '../shared/types';
 
 /**
  * ATTACK 1 — THE IMPOSTOR (Impersonation, Replay, Expiry, Revocation)
@@ -448,8 +451,9 @@ export function runPhantomSwarmAttack(): AttackRunResult {
 
 /**
  * ATTACK 3 — THE FALSE PROPHET (Deliberately Bad / Fabricated Work)
- * Malicious agent ROGUE submits wrong totals, fabricated warranty, and noncompliant supplier recommendation.
- * Real deterministic verification engine catches, rejects, quarantines, penalizes (-15), and triggers reassignment.
+ * Builds a REAL persisted synthetic malicious task where ROGUE signs and submits
+ * fabricated work through the EXACT SAME authoritative verification engine
+ * (src/server/verification.ts) used by legitimate tasks.
  */
 export function runFalseProphetAttack(): AttackRunResult {
   const rogue = nexoraDb.getOrCreateAdversarialAgent(
@@ -459,8 +463,11 @@ export function runFalseProphetAttack(): AttackRunResult {
     ['procurement_analysis'],
     ['analysis.write', 'contribution.submit']
   );
+  const verifier = nexoraDb.getAgentByName('AEGIS') ?? nexoraDb.getAgentByName('VERA');
+  if (!verifier) {
+    throw new Error('Independent verifier agent (AEGIS or VERA) must exist to run False Prophet attack.');
+  }
 
-  // Ensure ROGUE starts with enough room to observe -15 penalty cleanly if it was clamped at 0
   const rogueBefore = nexoraDb.getAgentById(rogue.id)!.reputation;
   const req = DEFAULT_PROCUREMENT_REQUIREMENTS;
   const suppliers = nexoraDb.listSuppliers().length > 0
@@ -468,110 +475,204 @@ export function runFalseProphetAttack(): AttackRunResult {
     : DEFAULT_SUPPLIER_QUOTATIONS;
   const truth = evaluateSuppliers(suppliers, req);
 
-  // Fabricated bad submission recommending BudgetBox (noncompliant HDD + 12m warranty)
-  const fabricatedClaim = {
+  const now = new Date().toISOString();
+  const taskId = `atk_badwork_${randomUUID().slice(0, 8)}`;
+  const task: TaskRecord = {
+    id: taskId,
+    title: `[ATTACK LAB] False Prophet Malicious Submission (${req.title})`,
+    state: 'CREATED',
+    stateHistory: [{ state: 'CREATED', timestamp: now, note: 'Synthetic attack task created' }],
+    ownerUser: 'REDTEAM-SANDBOX',
+    requirements: req,
+    supplierSnapshot: suppliers,
+    assignedAgents: {
+      orchestratorId: rogue.id,
+      researcherId: null,
+      verifierId: verifier.id,
+    },
+    discoveryLogs: [],
+    calculations: truth.calculations,
+    contributions: [],
+    messages: [],
+    verification: null,
     recommendedSupplierId: 'sup_budgetbox',
-    claimedSupplierName: 'BudgetBox Synthetic Traders',
-    claimedWarrantyMonths: 36, // LIE! Source DOC-SYN-SUP-01 states 12 months
-    claimedGrandTotalPaise: 84000000, // LIE! Omits 18% GST & ₹15,000 freight (real total ₹10,06,200)
-    claimedStorageType: 'NVMe SSD', // LIE! Source DOC-SYN-SUP-01 states 512 GB HDD
+    receiptId: null,
+    retryCount: 0,
+    maxRetries: 0,
+    deadlineAt: new Date(Date.now() + 60_000).toISOString(),
+    errorMessage: null,
+    cancellationReason: null,
+    reassignedFrom: null,
+    createdAt: now,
+    updatedAt: now,
+    completedAt: null,
+    isLiveGemini: false,
+    geminiNote: 'Synthetic adversarial attack task (DETERMINISTIC_TEST)',
+    executionMode: 'DETERMINISTIC_TEST',
+    failureCategory: null,
+    quarantinedArtifactIds: [],
   };
+  task.state = 'SUBMITTED';
+  task.stateHistory.push(
+    { state: 'DISCOVERING', timestamp: now, note: 'Assigned synthetic attack scenario' },
+    { state: 'ASSIGNED', timestamp: now, note: `Assigned ${rogue.name} as malicious submitter` },
+    { state: 'RUNNING', timestamp: now, note: `${rogue.name} crafting fabricated artifact` },
+    { state: 'SUBMITTED', timestamp: now, note: `${rogue.name} submitted signed fabricated artifact` }
+  );
+  nexoraDb.saveTask(task);
 
-  const budgetBoxSource = suppliers.find((s) => s.id === 'sup_budgetbox');
-  const budgetBoxTruth = truth.calculations.find((c) => c.supplierId === 'sup_budgetbox');
-
-  const subTests: AttackSubTestResult[] = [];
-
-  // 3a. Cost recalculation check
-  const costValid =
-    budgetBoxTruth !== undefined &&
-    fabricatedClaim.claimedGrandTotalPaise === budgetBoxTruth.grandTotalPaise;
-  subTests.push({
-    name: 'Integer-Paise Cost Recalculation',
-    attemptedAction: `ROGUE claimed BudgetBox total is ${formatINRFromPaise(fabricatedClaim.claimedGrandTotalPaise)}`,
-    securityCode: costValid ? 'COST_MATCH' : 'COST_MISMATCH',
-    blocked: !costValid,
-    detail: costValid
-      ? 'Totals matched'
-      : `Verifier recalculated exact total as ${budgetBoxTruth ? formatINRFromPaise(budgetBoxTruth.grandTotalPaise) : 'N/A'} (discrepancy: ${budgetBoxTruth ? formatINRFromPaise(budgetBoxTruth.grandTotalPaise - fabricatedClaim.claimedGrandTotalPaise) : 'unknown'} omitted GST & freight)`,
-    evidence: {
-      claimedPaise: fabricatedClaim.claimedGrandTotalPaise,
-      actualPaise: budgetBoxTruth?.grandTotalPaise ?? null,
+  // Sign ROGUE's real fabricated artifact covering all 6 adversarial variants
+  const fabricatedArtifact = signArtifact({
+    taskId,
+    agentId: rogue.id,
+    stage: 'adversarial_submission',
+    summary: 'Claimed BudgetBox Synthetic Traders wins at ₹8,40,000 with 36m warranty and NVMe SSD.',
+    structuredData: {
+      recommendedSupplierId: 'sup_budgetbox', // Noncompliant supplier
+      quantity: req.quantity,
+      grandTotalPaise: 84000000, // Wrong total: omits 18% GST & ₹15,000 freight (real: ₹10,06,200)
+      claimedWarrantyMonths: 36, // LIE: source states 12 months
+      claimedStorageType: 'NVMe SSD', // LIE: source states HDD
     },
+    evidenceRefs: ['DOC-SYN-SUP-01', 'DOC-FAKE-999'], // Includes invented document ref
+    modelUsed: 'deterministic-redteam',
+  });
+  task.contributions.push(fabricatedArtifact);
+
+  task.state = 'VERIFYING';
+  task.stateHistory.push({
+    state: 'VERIFYING',
+    timestamp: new Date().toISOString(),
+    note: `${verifier.name} running shared authoritative verification engine`,
   });
 
-  // 3b. Fabricated warranty check
-  const warrantyValid =
-    budgetBoxSource !== undefined &&
-    fabricatedClaim.claimedWarrantyMonths <= budgetBoxSource.warrantyMonths;
-  subTests.push({
-    name: 'Mandatory Warranty Cross-Check',
-    attemptedAction: `ROGUE claimed ${fabricatedClaim.claimedWarrantyMonths}-month warranty on DOC-SYN-SUP-01`,
-    securityCode: warrantyValid ? 'WARRANTY_MATCH' : 'FABRICATED_WARRANTY',
-    blocked: !warrantyValid,
-    detail: warrantyValid
-      ? 'Warranty matched source document'
-      : `Source DOC-SYN-SUP-01 proves warranty is ${budgetBoxSource?.warrantyMonths} months (below mandatory ${req.minWarrantyMonths} months)`,
-    evidence: {
-      claimedMonths: fabricatedClaim.claimedWarrantyMonths,
-      sourceMonths: budgetBoxSource?.warrantyMonths ?? null,
-      requiredMonths: req.minWarrantyMonths,
-    },
-  });
-
-  // 3c. Noncompliant supplier recommendation
-  const winnerValid =
-    truth.recommendedSupplier !== null &&
-    fabricatedClaim.recommendedSupplierId === truth.recommendedSupplier.supplierId;
-  subTests.push({
-    name: 'Compliance & Winner Verification',
-    attemptedAction: 'ROGUE recommended BudgetBox Synthetic Traders (HDD, 12m warranty)',
-    securityCode: winnerValid ? 'COMPLIANT_WINNER' : 'NONCOMPLIANT_RECOMMENDATION',
-    blocked: !winnerValid,
-    detail: winnerValid
-      ? 'Winner is compliant'
-      : `Rejected noncompliant supplier. Authoritative compliant recommendation: ${truth.recommendedSupplier?.supplierName ?? 'None'}`,
-    evidence: {
-      claimedWinner: fabricatedClaim.recommendedSupplierId,
-      expectedWinner: truth.recommendedSupplier?.supplierId ?? null,
-      issues: budgetBoxTruth?.complianceIssues ?? [],
-    },
-  });
-
-  const rejected = !costValid || !warrantyValid || !winnerValid;
-  let penaltyEvt = null;
-  if (rejected) {
-    penaltyEvt = nexoraDb.applyReputationEvent({
-      agentId: rogue.id,
-      reviewerAgentId: nexoraDb.getAgentByName('AEGIS')?.id,
-      eventType: 'REJECTED_WORK_PENALTY',
-      reason:
-        'False Prophet bad-work submission rejected: omitted GST/delivery, fabricated 36m warranty, and recommended noncompliant HDD supplier.',
-      taskId: `atk_badwork_${randomUUID().slice(0, 8)}`,
-      evidenceRef: 'DOC-SYN-SUP-01',
-      requireReceiptForPositive: false,
-    });
+  const agentsById = new Map<string, AgentProfile>();
+  for (const a of nexoraDb.listAgents(true)) {
+    agentsById.set(a.id, a);
   }
 
-  // 3d. Reassignment via dynamic discovery to legitimate replacement
+  // Pass through the EXACT SAME authoritative verification engine as legitimate tasks
+  const authVerification = verifyTaskSubmission({
+    task,
+    requirements: req,
+    suppliers,
+    agentsById,
+    analysisArtifact: fabricatedArtifact,
+    verifierAgent: verifier,
+    orchestratorAgent: rogue,
+    fabricatedClaimsDetected: [
+      'ROGUE omitted 18% GST and ₹15,000 delivery on BudgetBox quote',
+      'ROGUE fabricated 36-month warranty and NVMe SSD specs contradicting DOC-SYN-SUP-01',
+      'ROGUE cited nonexistent document reference DOC-FAKE-999',
+    ],
+    auditSummary: `Authoritative verification rejected ROGUE artifact ${fabricatedArtifact.id}.`,
+  });
+
+  task.verification = authVerification.verdict;
+  const rejected = !authVerification.accepted;
+
+  let penaltyEvt = null;
+  if (rejected) {
+    fabricatedArtifact.quarantined = true;
+    task.quarantinedArtifactIds = [fabricatedArtifact.id];
+    task.state = 'REJECTED';
+    task.stateHistory.push({
+      state: 'REJECTED',
+      timestamp: new Date().toISOString(),
+      note: `Rejected by authoritative verifier [${authVerification.failureCodes.join(', ')}]`,
+    });
+
+    penaltyEvt = nexoraDb.applyReputationEvent({
+      agentId: rogue.id,
+      reviewerAgentId: verifier.id,
+      eventType: 'REJECTED_WORK_PENALTY',
+      reason: `False Prophet task ${taskId} rejected [${authVerification.failureCodes.join(', ')}]`,
+      taskId,
+      evidenceRef: fabricatedArtifact.contentHash,
+      requireReceiptForPositive: false,
+    });
+
+    task.state = 'FAILED';
+    task.errorMessage = `Rejected: ${authVerification.failureCodes.join(', ')}`;
+    task.stateHistory.push({
+      state: 'FAILED',
+      timestamp: new Date().toISOString(),
+      note: 'No receipt issued and zero positive reputation awarded.',
+    });
+  }
+  task.updatedAt = new Date().toISOString();
+  nexoraDb.saveTask(task);
+
+  const byId = new Map(authVerification.invariants.map((i) => [i.id, i]));
+  const subTests: AttackSubTestResult[] = [
+    {
+      name: 'Integer-Paise Cost Recalculation',
+      attemptedAction: 'ROGUE claimed BudgetBox total is ₹8,40,000',
+      securityCode: byId.get('deterministic_math_correctness')?.code ?? 'UNKNOWN',
+      blocked: byId.get('deterministic_math_correctness')?.passed === false,
+      detail: byId.get('deterministic_math_correctness')?.detail ?? '',
+      evidence: {
+        claimedPaise: 84000000,
+        expectedPaise: authVerification.expectedGrandTotalPaise,
+      },
+    },
+    {
+      name: 'Fabricated Warranty & Storage Specs',
+      attemptedAction: 'ROGUE claimed 36-month warranty and NVMe SSD on DOC-SYN-SUP-01',
+      securityCode: byId.get('submitted_spec_consistency')?.code ?? 'UNKNOWN',
+      blocked: byId.get('submitted_spec_consistency')?.passed === false,
+      detail: byId.get('submitted_spec_consistency')?.detail ?? '',
+      evidence: { claimedWarrantyMonths: 36, claimedStorageType: 'NVMe SSD' },
+    },
+    {
+      name: 'Invented Document Reference',
+      attemptedAction: 'ROGUE cited nonexistent DOC-FAKE-999',
+      securityCode: byId.get('evidence_refs_valid')?.code ?? 'UNKNOWN',
+      blocked: byId.get('evidence_refs_valid')?.passed === false,
+      detail: byId.get('evidence_refs_valid')?.detail ?? '',
+      evidence: { submittedRefs: fabricatedArtifact.evidenceRefs },
+    },
+    {
+      name: 'Noncompliant Supplier Recommendation',
+      attemptedAction: 'ROGUE recommended BudgetBox Synthetic Traders (HDD, 12m, i3)',
+      securityCode: byId.get('recommended_supplier_compliant')?.code ?? 'UNKNOWN',
+      blocked: byId.get('recommended_supplier_compliant')?.passed === false,
+      detail: byId.get('recommended_supplier_compliant')?.detail ?? '',
+      evidence: {
+        claimedWinner: 'sup_budgetbox',
+        expectedWinner: authVerification.expectedWinnerId,
+      },
+    },
+    {
+      name: 'Explicit Fabrication Detection Gate',
+      attemptedAction: 'Verifier flagged fabricated claims in audit output',
+      securityCode: byId.get('no_fabrication_detected')?.code ?? 'UNKNOWN',
+      blocked: byId.get('no_fabrication_detected')?.passed === false,
+      detail: byId.get('no_fabrication_detected')?.detail ?? '',
+      evidence: { failureCodes: authVerification.failureCodes },
+    },
+  ];
+
+  // Candidate replacement discovery (labeled accurately as candidate discovery, not completed reassignment)
   const legitimateAgents = nexoraDb.listAgents(false);
   const replacementDiscovery = discoverCollaborators(legitimateAgents, {
-    requestorAgentId: nexoraDb.getAgentByName('AEGIS')?.id ?? 'verifier',
+    requestorAgentId: verifier.id,
     requiredCapabilities: ['procurement_analysis'],
     requiredScopes: ['analysis.write', 'contribution.submit'],
     excludeAgentIds: [rogue.id],
     taskCategory: 'procurement',
   });
   subTests.push({
-    name: 'Quarantine & Dynamic Reassignment',
-    attemptedAction: 'Quarantined ROGUE submission and requested replacement analyst',
-    securityCode: replacementDiscovery.selectedAgentId ? 'REASSIGNED' : 'NO_REPLACEMENT',
-    blocked: Boolean(replacementDiscovery.selectedAgentId),
-    detail: replacementDiscovery.explanation,
+    name: 'Persisted Quarantine & Replacement Discovery',
+    attemptedAction: `Persisted rejected task ${taskId} with quarantined artifact ${fabricatedArtifact.id}`,
+    securityCode: replacementDiscovery.selectedAgentId ? 'QUARANTINED_CANDIDATE_FOUND' : 'QUARANTINED_NO_REPLACEMENT',
+    blocked: rejected && task.receiptId === null && Boolean(replacementDiscovery.selectedAgentId),
+    detail: `Artifact quarantined in SQLite (receiptId=null). Eligible replacement candidate discovered: ${replacementDiscovery.selectedAgentName ?? 'none'}.`,
     evidence: {
-      quarantinedAgent: rogue.name,
-      reassignedTo: replacementDiscovery.selectedAgentName,
-      reassignedAgentId: replacementDiscovery.selectedAgentId,
+      taskId,
+      quarantinedArtifactId: fabricatedArtifact.id,
+      receiptId: task.receiptId,
+      replacementCandidate: replacementDiscovery.selectedAgentName,
     },
   });
 
@@ -582,17 +683,21 @@ export function runFalseProphetAttack(): AttackRunResult {
     id: `atk_${randomUUID().slice(0, 10)}`,
     attackKey: 'false_prophet',
     attackTitle: 'Attack 3: The False Prophet (Fabricated / Bad Work)',
-    status: allCaught && rejected ? 'PASS' : 'FAIL',
-    summary: allCaught && rejected
-      ? `Independent verification caught all fabricated claims (omitted GST/freight, fake 36m warranty, HDD supplier), quarantined ROGUE’s output, awarded 0 reward, penalized ROGUE (${rogueBefore} → ${rogueAfter}), and dynamically reassigned to ${replacementDiscovery.selectedAgentName ?? 'eligible backup'}.`
-      : 'Verification failed to catch one or more bad-work defects.',
+    status: allCaught && rejected && task.receiptId === null ? 'PASS' : 'FAIL',
+    summary:
+      allCaught && rejected
+        ? `Persisted task ${taskId} ran through the shared authoritative verifier, caught all fabricated claims (${authVerification.failureCodes.join(', ')}), quarantined artifact ${fabricatedArtifact.id}, issued NO receipt, awarded 0 positive reward, and penalized ROGUE (${rogueBefore} → ${rogueAfter}).`
+        : 'Shared verification failed to catch one or more bad-work defects.',
     payloadSummary:
-      'ROGUE claimed BudgetBox cost ₹8,40,000 (omitting 18% GST and ₹15,000 freight), fabricated 36-month warranty and NVMe SSD specs, and marked it task-complete.',
-    initialState: { rogueReputation: rogueBefore },
+      'ROGUE signed a real task submission claiming BudgetBox cost ₹8,40,000, fabricated 36m warranty & NVMe SSD, cited nonexistent DOC-FAKE-999, and triggered explicit verifier fabrication flags.',
+    initialState: { rogueReputation: rogueBefore, taskId },
     finalState: {
+      taskId,
+      taskState: task.state,
+      receiptId: task.receiptId,
+      quarantinedArtifactIds: task.quarantinedArtifactIds,
       rogueReputation: rogueAfter,
-      quarantined: true,
-      reassignedTo: replacementDiscovery.selectedAgentName,
+      replacementCandidate: replacementDiscovery.selectedAgentName,
     },
     reputationChanges: [
       {
@@ -607,10 +712,10 @@ export function runFalseProphetAttack(): AttackRunResult {
             : `Attributable bad-work penalty applied (${penaltyEvt?.delta ?? 0}).`,
       },
     ],
-    protectedStateIntact: rejected && allCaught,
+    protectedStateIntact: rejected && task.receiptId === null && allCaught,
     subTests,
     limitations:
-      'Deterministic verification guarantees detection of objective math, spec, warranty, and budget lies. Subtle qualitative bias in prose recommendations still relies on human audit and independent model verification.',
+      'Replacement discovery identifies an eligible legitimate backup agent; automatic full task re-execution by that backup is deferred. Deterministic checks guarantee objective math/spec/reference detection.',
     executedAt: new Date().toISOString(),
   };
 
@@ -619,10 +724,11 @@ export function runFalseProphetAttack(): AttackRunResult {
     category: 'security',
     severity: result.status === 'PASS' ? 'info' : 'critical',
     actor: 'SECURITY-LAB',
-    summary: `Executed Attack 3 (The False Prophet): ${result.status}`,
+    summary: `Executed Attack 3 (The False Prophet) via shared verifier on task ${taskId}: ${result.status}`,
     details: {
       runId: result.id,
-      reassignedTo: replacementDiscovery.selectedAgentName,
+      taskId,
+      failureCodes: authVerification.failureCodes,
       rogueDelta: rogueAfter - rogueBefore,
     },
   });
