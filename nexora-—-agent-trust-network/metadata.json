@@ -1,0 +1,6 @@
+{
+  "name": "NEXORA — Agent Trust Network",
+  "description": "Cryptographically verifiable multi-agent collaboration network with capability discovery, signed messaging, evidence-based reputation, adversarial security testing, and Proof of Collaboration receipts.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
