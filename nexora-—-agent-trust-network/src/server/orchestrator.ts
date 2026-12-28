@@ -20,10 +20,10 @@ import type {
 import {
   createSignedEnvelope,
   signBytes,
-  verifySignedEnvelope,
 } from './crypto';
 import { createContributionHash, nexoraDb } from './db';
 import { finalizeVerifiedTask } from './finalization';
+import { acceptSignedMessage } from './messaging';
 import {
   analysisOutputSchema,
   createLiveGeminiProvider,
@@ -160,33 +160,21 @@ function sendAndVerifyHermesMessage(params: {
     payload: params.payload,
   });
 
-  const verification = verifySignedEnvelope({
+  const ingress = acceptSignedMessage({
     envelope,
-    senderAgent: sender,
-    requiredScope: params.requiredScope,
-    hasNonceBeenUsed: (n) => nexoraDb.hasNonceBeenUsed(n),
     validTaskIds: new Set([params.task.id]),
+    requiredScopeOverride: params.requiredScope,
   });
 
-  nexoraDb.recordMessage(envelope, verification.valid, verification.code);
-  if (!verification.valid) {
+  if (!ingress.accepted) {
     nexoraDb.logAudit({
       category: 'messaging',
       severity: 'critical',
       actor: sender.name,
-      summary: `Hermes envelope rejected (${verification.code}) on task ${params.task.id}`,
-      details: { messageId: envelope.messageId, reason: verification.reason },
+      summary: `Hermes envelope rejected (${ingress.verification.code}) on task ${params.task.id}`,
+      details: { messageId: envelope.messageId, reason: ingress.verification.reason },
     });
-    throw new Error(`Hermes message verification failed: ${verification.reason}`);
-  }
-
-  const consumed = nexoraDb.consumeNonceAtomic(
-    envelope.nonce,
-    envelope.messageId,
-    sender.id
-  );
-  if (!consumed) {
-    throw new Error(`Atomic nonce rejection for replayed nonce ${envelope.nonce}`);
+    throw new Error(`Hermes message verification failed: ${ingress.verification.reason}`);
   }
 
   params.task.messages.push(envelope);

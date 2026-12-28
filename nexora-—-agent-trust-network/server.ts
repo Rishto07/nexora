@@ -15,6 +15,7 @@ import type {
   NetworkControlState,
   OperatorAuthStatus,
   PermissionScope,
+  PortableVerificationBundle,
   ProofOfCollaborationReceipt,
   SupplierQuotation,
 } from './src/shared/types';
@@ -339,7 +340,8 @@ app.post('/api/agents/:id/status', requireOperator, (req, res) => {
     nexoraDb.emit('network_updated', buildNetworkState());
     res.json({ agent, network: buildNetworkState() });
   } catch (err) {
-    res.status(404).json({ error: err instanceof Error ? err.message : 'Agent not found' });
+    const msg = err instanceof Error ? err.message : 'Agent not found';
+    res.status(msg.includes('permanently revoked') ? 409 : 404).json({ error: msg });
   }
 });
 
@@ -518,16 +520,63 @@ app.get('/api/receipts', (_req, res) => {
   });
 });
 
+app.get('/api/trust-anchor/public-key', (_req, res) => {
+  const anchor = nexoraDb.getTrustAnchor();
+  res.json({
+    fingerprint: anchor.fingerprint,
+    publicKeyPem: anchor.publicKeyPem,
+  });
+});
+
+app.get('/api/receipts/:id/bundle', (req, res) => {
+  const receipt = nexoraDb.getReceiptById(req.params.id);
+  if (!receipt) {
+    res.status(404).json({ error: 'Receipt not found' });
+    return;
+  }
+  const task = nexoraDb.getTaskById(receipt.payload.taskId);
+  if (!task) {
+    res.status(404).json({ error: 'Associated task record not found' });
+    return;
+  }
+  const repEvents = nexoraDb
+    .listReputationEvents(undefined, 500)
+    .filter((e) => receipt.payload.reputationEventRefs.includes(e.id));
+
+  const bundle: PortableVerificationBundle = {
+    bundleVersion: 'nexora.omega.bundle.v1',
+    receipt,
+    taskInput: {
+      taskId: task.id,
+      requirements: task.requirements,
+      suppliers: task.supplierSnapshot,
+    },
+    contributions: task.contributions,
+    verdict: task.verification,
+    finalResult: {
+      recommendedSupplierId: task.recommendedSupplierId,
+      calculations: task.calculations,
+    },
+    reputationEvents: repEvents,
+    trustAnchorFingerprint: nexoraDb.getTrustAnchor().fingerprint,
+    exportedAt: new Date().toISOString(),
+  };
+  res.json(bundle);
+});
+
 app.post('/api/receipts/verify', (req, res) => {
   const body = req.body as { receipt?: ProofOfCollaborationReceipt };
-  if (!body?.receipt || typeof body.receipt !== 'object') {
+  if (!body || typeof body !== 'object' || !body.receipt || typeof body.receipt !== 'object') {
     res.status(400).json({ error: 'Provide a JSON Proof of Collaboration receipt to verify.' });
     return;
   }
 
   const anchor = nexoraDb.getTrustAnchor();
   const receipt = body.receipt;
-  const taskId = receipt.payload?.taskId;
+  const taskId =
+    receipt.payload && typeof receipt.payload === 'object' && typeof receipt.payload.taskId === 'string'
+      ? receipt.payload.taskId
+      : undefined;
   const storedTask = taskId ? nexoraDb.getTaskById(taskId) : null;
 
   const knownTaskInputHash = storedTask
@@ -549,6 +598,26 @@ app.post('/api/receipts/verify', (req, res) => {
       )
     : undefined;
 
+  const knownFinalResultHash =
+    storedTask && storedTask.verification
+      ? sha256Hex(
+          canonicalJson({
+            recommendedSupplierId: storedTask.recommendedSupplierId,
+            calculations: storedTask.calculations,
+            verdict: storedTask.verification,
+          })
+        )
+      : undefined;
+
+  const knownReputationEventIds = storedTask
+    ? new Set(
+        nexoraDb
+          .listReputationEvents(undefined, 500)
+          .filter((e) => e.taskId === storedTask.id && e.accepted)
+          .map((e) => e.id)
+      )
+    : undefined;
+
   const report = verifyProofReceipt({
     receipt,
     pinnedTrustAnchorPublicKeyPem: anchor.publicKeyPem,
@@ -556,9 +625,11 @@ app.post('/api/receipts/verify', (req, res) => {
     knownTaskInputHash,
     knownContributionHashes,
     knownEvidenceHashes,
+    knownFinalResultHash,
+    knownReputationEventIds,
   });
 
-  res.json(report);
+  res.status(report.overallValid ? 200 : 400).json(report);
 });
 
 // --- Adversarial Security Laboratory (Project LOKI) ---
@@ -707,6 +778,9 @@ const PORT = Number(process.env.PORT || 3000);
 const HOST = process.env.HOST?.trim() || '127.0.0.1';
 
 async function start() {
+  // Reconcile any interrupted active tasks from prior server sessions on startup
+  nexoraDb.reconcileInterruptedTasks();
+
   const distDir = path.resolve(process.cwd(), 'dist');
   const isProd = process.env.NODE_ENV === 'production' && fs.existsSync(path.join(distDir, 'index.html'));
 

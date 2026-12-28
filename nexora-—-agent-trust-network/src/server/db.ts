@@ -294,6 +294,17 @@ class NexoraDatabase {
         first_task_id TEXT NOT NULL,
         rewarded_at TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS message_rejections (
+        id TEXT PRIMARY KEY,
+        message_id TEXT NOT NULL,
+        task_id TEXT NOT NULL,
+        sender_id TEXT NOT NULL,
+        recipient_id TEXT NOT NULL,
+        verification_code TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        rejected_at TEXT NOT NULL
+      );
     `);
 
     // Safe additive migration: enforce one authoritative final receipt per task
@@ -696,6 +707,12 @@ class NexoraDatabase {
   public updateAgentStatus(id: string, status: AgentStatus, actor: string, reason: string): AgentProfile {
     const agent = this.getAgentById(id);
     if (!agent) throw new Error('Agent not found');
+    // Permanent credential revocation: revoked keys can NEVER be reactivated via status change.
+    if (agent.status === 'revoked' && status !== 'revoked') {
+      throw new Error(
+        `Agent ${agent.name} credentials are permanently revoked and cannot be reactivated. Register a new key/identity via rotation instead.`
+      );
+    }
     const availability = status === 'active' ? 'available' : 'offline';
     this.db
       .prepare('UPDATE agents SET status = ?, availability = ? WHERE id = ?')
@@ -710,6 +727,62 @@ class NexoraDatabase {
     });
     this.emit('agent_updated', updated);
     return updated;
+  }
+
+  /**
+   * Startup reconciliation policy: any task left in an active in-memory state
+   * after a process restart has no active AbortController and is marked FAILED
+   * with failureCategory='CANCELLED' rather than lingering as a zombie task.
+   */
+  public reconcileInterruptedTasks(): string[] {
+    const activeStates = new Set([
+      'CREATED',
+      'DISCOVERING',
+      'ASSIGNED',
+      'RUNNING',
+      'SUBMITTED',
+      'VERIFYING',
+      'VERIFIED',
+    ]);
+    const now = new Date().toISOString();
+    const reconciled: string[] = [];
+    const rows = this.db
+      .prepare('SELECT id, record_json FROM tasks')
+      .all() as { id: string; record_json: string }[];
+    for (const row of rows) {
+      const task = JSON.parse(row.record_json) as TaskRecord;
+      if (activeStates.has(task.state)) {
+        task.stateHistory.push({
+          state: 'FAILED',
+          timestamp: now,
+          note: 'Interrupted by server restart (no active execution controller); reconciled on startup.',
+        });
+        task.state = 'FAILED';
+        task.failureCategory = 'CANCELLED';
+        task.errorMessage =
+          'Task was interrupted by a server restart and reconciled on startup. No receipt or positive reward was issued.';
+        task.updatedAt = now;
+        this.saveTaskNoEmit(task);
+        reconciled.push(task.id);
+      }
+    }
+    if (reconciled.length > 0) {
+      this.logAudit({
+        category: 'operator',
+        severity: 'warning',
+        actor: 'NEXORA-STARTUP',
+        summary: `Reconciled ${reconciled.length} interrupted task(s) from prior server session`,
+        details: { reconciledTaskIds: reconciled },
+      });
+    }
+    return reconciled;
+  }
+
+  public hasMessageIdBeenUsed(messageId: string): boolean {
+    const row = this.db
+      .prepare('SELECT message_id FROM messages WHERE message_id = ?')
+      .get(messageId) as { message_id: string } | undefined;
+    return Boolean(row);
   }
 
   public hasNonceBeenUsed(nonce: string): boolean {
@@ -733,27 +806,50 @@ class NexoraDatabase {
     }
   }
 
+  /**
+   * Append-only accepted-message persistence.
+   * Rejected attempts are stored separately in message_rejections and NEVER overwrite accepted history.
+   */
   public recordMessage(
     envelope: SignedEnvelope,
     verified: boolean,
-    verificationCode: string
+    verificationCode: string,
+    rejectionReason = ''
   ): void {
-    this.db
-      .prepare(
-        `INSERT OR REPLACE INTO messages (
-          message_id, task_id, sender_id, recipient_id, envelope_json, verified, verification_code, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-      )
-      .run(
-        envelope.messageId,
-        envelope.taskId,
-        envelope.senderAgentId,
-        envelope.recipientAgentId,
-        JSON.stringify(envelope),
-        verified ? 1 : 0,
-        verificationCode,
-        envelope.timestamp
-      );
+    if (verified) {
+      this.db
+        .prepare(
+          `INSERT INTO messages (
+            message_id, task_id, sender_id, recipient_id, envelope_json, verified, verification_code, created_at
+          ) VALUES (?, ?, ?, ?, ?, 1, ?, ?)`
+        )
+        .run(
+          envelope.messageId,
+          envelope.taskId,
+          envelope.senderAgentId,
+          envelope.recipientAgentId,
+          JSON.stringify(envelope),
+          verificationCode,
+          envelope.timestamp
+        );
+    } else {
+      this.db
+        .prepare(
+          `INSERT INTO message_rejections (
+            id, message_id, task_id, sender_id, recipient_id, verification_code, reason, rejected_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          `mrej_${randomUUID().slice(0, 12)}`,
+          envelope.messageId || 'unknown',
+          envelope.taskId || 'unknown',
+          envelope.senderAgentId || 'unknown',
+          envelope.recipientAgentId || 'unknown',
+          verificationCode,
+          rejectionReason || verificationCode,
+          new Date().toISOString()
+        );
+    }
   }
 
   /**

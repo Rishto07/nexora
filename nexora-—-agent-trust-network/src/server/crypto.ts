@@ -7,6 +7,7 @@ import {
   sign as cryptoSign,
   verify as cryptoVerify,
 } from 'node:crypto';
+import { z } from 'zod';
 import { canonicalJson } from '../shared/domain';
 import type {
   AgentProfile,
@@ -15,6 +16,7 @@ import type {
   PermissionScope,
   ProofOfCollaborationReceipt,
   ProofReceiptPayload,
+  ReceiptVerificationLevel,
   ReceiptVerificationReport,
   SignedEnvelope,
 } from '../shared/types';
@@ -23,7 +25,88 @@ export const HERMES_DOMAIN = 'NEXORA-HERMES-v1|';
 export const POP_DOMAIN = 'NEXORA-GENESIS-POP-v1|';
 export const RECEIPT_DOMAIN = 'NEXORA-OMEGA-RECEIPT-v1|';
 export const MAX_ENVELOPE_BYTES = 128 * 1024;
+export const MAX_RECEIPT_BYTES = 256 * 1024;
 export const MAX_CLOCK_SKEW_MS = 60 * 1000;
+export const DEFAULT_ENVELOPE_TTL_MS = 5 * 60 * 1000;
+export const MAX_ENVELOPE_TTL_MS = 10 * 60 * 1000;
+
+export const SHA256_HEX_RE = /^[a-f0-9]{64}$/i;
+
+/**
+ * Server-owned permission mapping per Hermes message type.
+ * Callers cannot downgrade or skip required authorization scopes.
+ */
+export const REQUIRED_SCOPE_BY_MESSAGE_TYPE: Partial<Record<MessageType, PermissionScope>> = {
+  TASK_DELEGATION: 'task.delegate',
+  EVIDENCE_SUBMISSION: 'evidence.extract',
+  ANALYSIS_SUBMISSION: 'analysis.write',
+  VERIFICATION_VERDICT: 'result.verify',
+  DISCOVERY_QUERY: 'agent.discover',
+};
+
+const sha256Schema = z.string().regex(SHA256_HEX_RE, 'Expected 64-character hex SHA-256 digest');
+const base64SigSchema = z.string().min(60).max(512);
+
+const receiptPayloadSchema = z.object({
+  protocolVersion: z.literal('nexora.omega.receipt.v1'),
+  receiptId: z.string().min(3).max(120),
+  taskId: z.string().min(3).max(120),
+  taskTitle: z.string().min(1).max(240),
+  taskInputHash: sha256Schema,
+  participatingAgents: z
+    .array(
+      z.object({
+        agentId: z.string().min(3).max(120),
+        name: z.string().min(1).max(120),
+        ownerId: z.string().min(1).max(120),
+        role: z.string().min(1).max(60),
+        keyFingerprint: z.string().min(8).max(120),
+        publicKeyPem: z.string().min(32).max(2048),
+      })
+    )
+    .min(1)
+    .max(12),
+  contributions: z
+    .array(
+      z.object({
+        id: z.string().min(2).max(120),
+        stage: z.string().min(2).max(60),
+        agentId: z.string().min(3).max(120),
+        contentHash: sha256Schema,
+        signature: base64SigSchema,
+      })
+    )
+    .min(1)
+    .max(24),
+  evidenceHashes: z
+    .array(
+      z.object({
+        documentRef: z.string().min(2).max(120),
+        sha256: sha256Schema,
+      })
+    )
+    .min(1)
+    .max(24),
+  verificationOutcome: z.object({
+    accepted: z.boolean(),
+    verifierAgentId: z.string().min(3).max(120),
+    checksPassed: z.number().int().min(0),
+    checksTotal: z.number().int().min(1),
+    summary: z.string().min(1).max(2000),
+  }),
+  finalResultHash: sha256Schema,
+  recommendedSupplierId: z.string().min(1).max(120).nullable(),
+  recommendedGrandTotalPaise: z.number().int().min(0).nullable(),
+  reputationEventRefs: z.array(z.string().min(2).max(120)).max(24),
+  issuedAt: z.string().refine((v) => !Number.isNaN(Date.parse(v)), 'Invalid ISO timestamp'),
+  trustAnchorFingerprint: z.string().min(8).max(120),
+});
+
+const proofReceiptSchema = z.object({
+  payload: receiptPayloadSchema,
+  networkSignature: base64SigSchema,
+  embeddedTrustAnchorPublicKeyPem: z.string().min(32).max(2048).optional(),
+});
 
 export function sha256Hex(input: string): string {
   return createHash('sha256').update(input, 'utf8').digest('hex');
@@ -127,7 +210,7 @@ export function createSignedEnvelope(params: {
   const nowMs = Date.now();
   const timestamp = params.timestampOverride ?? new Date(nowMs).toISOString();
   const expiresAt =
-    params.expiresAtOverride ?? new Date(nowMs + (params.ttlMs ?? 5 * 60 * 1000)).toISOString();
+    params.expiresAtOverride ?? new Date(nowMs + (params.ttlMs ?? DEFAULT_ENVELOPE_TTL_MS)).toISOString();
   const nonce = params.nonceOverride ?? randomUUID();
   const payloadHash = sha256Hex(canonicalJson(params.payload));
 
@@ -152,12 +235,24 @@ export function createSignedEnvelope(params: {
 export function verifySignedEnvelope(params: {
   envelope: SignedEnvelope;
   senderAgent: AgentProfile | null;
+  recipientAgent?: AgentProfile | null;
+  requireKnownRecipient?: boolean;
   requiredScope?: PermissionScope;
   hasNonceBeenUsed: (nonce: string) => boolean;
+  hasMessageIdBeenUsed?: (messageId: string) => boolean;
   validTaskIds?: Set<string>;
   nowMs?: number;
 }): EnvelopeVerificationResult {
-  const { envelope, senderAgent, requiredScope, hasNonceBeenUsed, validTaskIds } = params;
+  const {
+    envelope,
+    senderAgent,
+    recipientAgent,
+    requireKnownRecipient = false,
+    requiredScope,
+    hasNonceBeenUsed,
+    hasMessageIdBeenUsed,
+    validTaskIds,
+  } = params;
   const nowMs = params.nowMs ?? Date.now();
   const verifiedAt = new Date(nowMs).toISOString();
 
@@ -171,7 +266,18 @@ export function verifySignedEnvelope(params: {
     };
   }
 
-  const serializedSize = Buffer.byteLength(JSON.stringify(envelope), 'utf8');
+  let serializedSize = 0;
+  try {
+    serializedSize = Buffer.byteLength(JSON.stringify(envelope), 'utf8');
+  } catch {
+    return {
+      valid: false,
+      code: 'MALFORMED_PAYLOAD',
+      reason: 'Envelope payload cannot be serialized as JSON',
+      senderId: typeof envelope.senderAgentId === 'string' ? envelope.senderAgentId : 'unknown',
+      verifiedAt,
+    };
+  }
   if (serializedSize > MAX_ENVELOPE_BYTES) {
     return {
       valid: false,
@@ -193,19 +299,19 @@ export function verifySignedEnvelope(params: {
   }
 
   if (
-    !envelope.messageId ||
-    !envelope.senderAgentId ||
-    !envelope.recipientAgentId ||
-    !envelope.nonce ||
-    !envelope.signature ||
-    !envelope.payloadHash ||
-    !envelope.taskId
+    typeof envelope.messageId !== 'string' || !envelope.messageId.trim() ||
+    typeof envelope.senderAgentId !== 'string' || !envelope.senderAgentId.trim() ||
+    typeof envelope.recipientAgentId !== 'string' || !envelope.recipientAgentId.trim() ||
+    typeof envelope.nonce !== 'string' || envelope.nonce.length < 8 || envelope.nonce.length > 128 ||
+    typeof envelope.signature !== 'string' || !envelope.signature.trim() ||
+    typeof envelope.payloadHash !== 'string' || !SHA256_HEX_RE.test(envelope.payloadHash) ||
+    typeof envelope.taskId !== 'string' || !envelope.taskId.trim()
   ) {
     return {
       valid: false,
       code: 'MALFORMED_PAYLOAD',
-      reason: 'Envelope missing required signed header fields',
-      senderId: envelope.senderAgentId || 'unknown',
+      reason: 'Envelope missing or malformed required signed header fields',
+      senderId: typeof envelope.senderAgentId === 'string' ? envelope.senderAgentId : 'unknown',
       verifiedAt,
     };
   }
@@ -234,7 +340,7 @@ export function verifySignedEnvelope(params: {
     return {
       valid: false,
       code: 'AGENT_REVOKED',
-      reason: `Agent ${senderAgent.name} credentials have been revoked`,
+      reason: `Agent ${senderAgent.name} credentials have been permanently revoked`,
       senderId: senderAgent.id,
       verifiedAt,
     };
@@ -250,6 +356,37 @@ export function verifySignedEnvelope(params: {
     };
   }
 
+  if (requireKnownRecipient && !recipientAgent) {
+    return {
+      valid: false,
+      code: 'UNKNOWN_RECIPIENT',
+      reason: `Recipient "${envelope.recipientAgentId}" is not registered in the network`,
+      senderId: senderAgent.id,
+      verifiedAt,
+    };
+  }
+
+  if (recipientAgent) {
+    if (recipientAgent.status === 'revoked') {
+      return {
+        valid: false,
+        code: 'RECIPIENT_REVOKED',
+        reason: `Recipient ${recipientAgent.name} credentials have been permanently revoked`,
+        senderId: senderAgent.id,
+        verifiedAt,
+      };
+    }
+    if (recipientAgent.status === 'suspended') {
+      return {
+        valid: false,
+        code: 'RECIPIENT_SUSPENDED',
+        reason: `Recipient ${recipientAgent.name} is currently suspended`,
+        senderId: senderAgent.id,
+        verifiedAt,
+      };
+    }
+  }
+
   const tsMs = Date.parse(envelope.timestamp);
   const expMs = Date.parse(envelope.expiresAt);
   if (Number.isNaN(tsMs) || Number.isNaN(expMs)) {
@@ -257,6 +394,24 @@ export function verifySignedEnvelope(params: {
       valid: false,
       code: 'MALFORMED_PAYLOAD',
       reason: 'Invalid timestamp or expiresAt format',
+      senderId: senderAgent.id,
+      verifiedAt,
+    };
+  }
+  if (expMs <= tsMs) {
+    return {
+      valid: false,
+      code: 'MALFORMED_PAYLOAD',
+      reason: 'Envelope expiresAt must be strictly after timestamp',
+      senderId: senderAgent.id,
+      verifiedAt,
+    };
+  }
+  if (expMs - tsMs > MAX_ENVELOPE_TTL_MS) {
+    return {
+      valid: false,
+      code: 'LIFETIME_EXCEEDED',
+      reason: `Envelope lifetime ${Math.round((expMs - tsMs) / 1000)}s exceeds maximum permitted ${MAX_ENVELOPE_TTL_MS / 1000}s`,
       senderId: senderAgent.id,
       verifiedAt,
     };
@@ -280,11 +435,43 @@ export function verifySignedEnvelope(params: {
     };
   }
 
+  if (hasMessageIdBeenUsed && hasMessageIdBeenUsed(envelope.messageId)) {
+    return {
+      valid: false,
+      code: 'DUPLICATE_MESSAGE_ID',
+      reason: `Message ID "${envelope.messageId}" has already been accepted; overwrite rejected`,
+      senderId: senderAgent.id,
+      verifiedAt,
+    };
+  }
+
   if (hasNonceBeenUsed(envelope.nonce)) {
     return {
       valid: false,
       code: 'REPLAYED_NONCE',
       reason: `Nonce "${envelope.nonce}" has already been consumed; replay rejected`,
+      senderId: senderAgent.id,
+      verifiedAt,
+    };
+  }
+
+  // Validate sender public key is Ed25519
+  try {
+    const pubKey = createPublicKey(senderAgent.publicKeyPem);
+    if (pubKey.asymmetricKeyType !== 'ed25519') {
+      return {
+        valid: false,
+        code: 'SIGNATURE_INVALID',
+        reason: `Registered public key for ${senderAgent.name} is not Ed25519`,
+        senderId: senderAgent.id,
+        verifiedAt,
+      };
+    }
+  } catch {
+    return {
+      valid: false,
+      code: 'SIGNATURE_INVALID',
+      reason: `Registered public key for ${senderAgent.name} failed to parse`,
       senderId: senderAgent.id,
       verifiedAt,
     };
@@ -319,11 +506,12 @@ export function verifySignedEnvelope(params: {
     };
   }
 
-  if (requiredScope && !senderAgent.scopes.includes(requiredScope)) {
+  const derivedScope = requiredScope ?? REQUIRED_SCOPE_BY_MESSAGE_TYPE[envelope.messageType];
+  if (derivedScope && !senderAgent.scopes.includes(derivedScope)) {
     return {
       valid: false,
       code: 'INVALID_SCOPE',
-      reason: `Agent ${senderAgent.name} lacks required permission scope "${requiredScope}"`,
+      reason: `Agent ${senderAgent.name} lacks required permission scope "${derivedScope}"`,
       senderId: senderAgent.id,
       verifiedAt,
       payloadHash: computedHash,
@@ -333,7 +521,7 @@ export function verifySignedEnvelope(params: {
   return {
     valid: true,
     code: 'VALID',
-    reason: `Signature, nonce, timestamp, payload digest, and scope verified for ${senderAgent.name}`,
+    reason: `Signature, nonce, lifetime, recipient, payload digest, and scope verified for ${senderAgent.name}`,
     senderId: senderAgent.id,
     verifiedAt,
     payloadHash: computedHash,
@@ -356,149 +544,317 @@ export function signProofReceipt(
 
 /**
  * Verifies a Proof of Collaboration receipt STRICTLY against the pinned server Trust Anchor public key.
- * Even if an attacker embeds a rogue replacement public key inside the receipt JSON, it is ignored and flagged.
+ * Distinguishes INVALID, SIGNATURE_VERIFIED (no baseline), and FULLY_VERIFIED.
+ * Never throws on malformed receipt input; never turns NOT_CHECKED into PASS.
  */
 export function verifyProofReceipt(params: {
-  receipt: ProofOfCollaborationReceipt;
+  receipt: unknown;
   pinnedTrustAnchorPublicKeyPem: string;
   pinnedTrustAnchorFingerprint: string;
   knownTaskInputHash?: string;
   knownContributionHashes?: Map<string, string>;
   knownEvidenceHashes?: Map<string, string>;
+  knownFinalResultHash?: string;
+  knownReputationEventIds?: Set<string>;
 }): ReceiptVerificationReport {
   const {
-    receipt,
+    receipt: rawReceipt,
     pinnedTrustAnchorPublicKeyPem,
     pinnedTrustAnchorFingerprint,
     knownTaskInputHash,
     knownContributionHashes,
     knownEvidenceHashes,
+    knownFinalResultHash,
+    knownReputationEventIds,
   } = params;
   const checks: ReceiptVerificationReport['checks'] = [];
+  const timestamp = new Date().toISOString();
 
-  // 1. Check protocol structure
-  const hasCore =
-    receipt?.payload?.protocolVersion === 'nexora.omega.receipt.v1' &&
-    Boolean(receipt?.payload?.receiptId) &&
-    Boolean(receipt?.payload?.taskId) &&
-    Boolean(receipt?.networkSignature);
+  // 0. Size & strict runtime schema check (never throws 500!)
+  let serializedSize = 0;
+  try {
+    serializedSize = Buffer.byteLength(JSON.stringify(rawReceipt), 'utf8');
+  } catch {
+    return {
+      overallValid: false,
+      verificationLevel: 'INVALID',
+      checks: [
+        {
+          id: 'schema',
+          label: 'Receipt Structure & Protocol Version',
+          passed: false,
+          status: 'FAIL',
+          detail: 'Receipt JSON cannot be serialized',
+        },
+      ],
+      trustAnchorExplanation:
+        'Malformed receipt rejected before cryptographic verification.',
+      verifiedAgainstFingerprint: pinnedTrustAnchorFingerprint,
+      timestamp,
+    };
+  }
+
+  if (serializedSize > MAX_RECEIPT_BYTES) {
+    return {
+      overallValid: false,
+      verificationLevel: 'INVALID',
+      checks: [
+        {
+          id: 'schema',
+          label: 'Receipt Structure & Protocol Version',
+          passed: false,
+          status: 'FAIL',
+          detail: `Receipt size ${serializedSize} bytes exceeds limit ${MAX_RECEIPT_BYTES} bytes`,
+        },
+      ],
+      trustAnchorExplanation: 'Oversized receipt rejected.',
+      verifiedAgainstFingerprint: pinnedTrustAnchorFingerprint,
+      timestamp,
+    };
+  }
+
+  const parsed = proofReceiptSchema.safeParse(rawReceipt);
+  if (!parsed.success) {
+    const issueSummary = parsed.error.issues
+      .slice(0, 3)
+      .map((i) => `${i.path.join('.') || '<root>'}: ${i.message}`)
+      .join('; ');
+    return {
+      overallValid: false,
+      verificationLevel: 'INVALID',
+      checks: [
+        {
+          id: 'schema',
+          label: 'Receipt Structure & Protocol Version',
+          passed: false,
+          status: 'FAIL',
+          detail: `Malformed receipt schema: ${issueSummary}`,
+        },
+      ],
+      trustAnchorExplanation:
+        'Malformed receipt rejected by strict runtime validation before cryptographic checks.',
+      verifiedAgainstFingerprint: pinnedTrustAnchorFingerprint,
+      timestamp,
+    };
+  }
+
+  const receipt = parsed.data as ProofOfCollaborationReceipt;
   checks.push({
     id: 'schema',
     label: 'Receipt Structure & Protocol Version',
-    passed: hasCore,
-    detail: hasCore
-      ? `Valid protocol ${receipt.payload.protocolVersion} (${receipt.payload.receiptId})`
-      : 'Receipt is missing required header fields or signature',
+    passed: true,
+    status: 'PASS',
+    detail: `Valid protocol ${receipt.payload.protocolVersion} (${receipt.payload.receiptId})`,
   });
 
-  // 2. Reject untrusted embedded replacement key
+  // Check duplicate participant, contribution, and evidence identifiers
+  const participantIds = new Set<string>();
+  let dupParticipant = false;
+  for (const p of receipt.payload.participatingAgents) {
+    if (participantIds.has(p.agentId)) dupParticipant = true;
+    participantIds.add(p.agentId);
+  }
+  const contribIds = new Set<string>();
+  let dupContrib = false;
+  for (const c of receipt.payload.contributions) {
+    if (contribIds.has(c.id)) dupContrib = true;
+    contribIds.add(c.id);
+  }
+  const evRefs = new Set<string>();
+  let dupEv = false;
+  for (const e of receipt.payload.evidenceHashes) {
+    if (evRefs.has(e.documentRef)) dupEv = true;
+    evRefs.add(e.documentRef);
+  }
+  const uniqueIdsOk = !dupParticipant && !dupContrib && !dupEv;
+  checks.push({
+    id: 'unique_references',
+    label: 'Unique Reference Set Integrity',
+    passed: uniqueIdsOk,
+    status: uniqueIdsOk ? 'PASS' : 'FAIL',
+    detail: uniqueIdsOk
+      ? 'No duplicate participant, contribution, or evidence identifiers'
+      : `Duplicate identifiers detected (participant=${dupParticipant}, contribution=${dupContrib}, evidence=${dupEv})`,
+  });
+
+  // 2. Trust anchor pinning check
   const embeddedMatchesPinned =
     !receipt.embeddedTrustAnchorPublicKeyPem ||
     receipt.embeddedTrustAnchorPublicKeyPem.trim() === pinnedTrustAnchorPublicKeyPem.trim();
+  const fpMatches = receipt.payload.trustAnchorFingerprint === pinnedTrustAnchorFingerprint;
+  const anchorOk = embeddedMatchesPinned && fpMatches;
   checks.push({
     id: 'trust_anchor_pin',
     label: 'Trust Anchor Pinning Check',
-    passed: embeddedMatchesPinned,
-    detail: embeddedMatchesPinned
+    passed: anchorOk,
+    status: anchorOk ? 'PASS' : 'FAIL',
+    detail: anchorOk
       ? `Matches pinned network trust anchor ${pinnedTrustAnchorFingerprint}`
-      : 'Untrusted replacement public key detected inside receipt JSON — ignored in favor of pinned network trust anchor',
+      : 'Embedded public key or trustAnchorFingerprint does not match pinned trust anchor',
   });
 
   // 3. Verify Network Signature strictly against pinned key
-  const signingInput = hasCore ? `${RECEIPT_DOMAIN}${canonicalJson(receipt.payload)}` : '';
-  const sigValid = hasCore
-    ? verifyBytes(pinnedTrustAnchorPublicKeyPem, signingInput, receipt.networkSignature)
-    : false;
+  const signingInput = `${RECEIPT_DOMAIN}${canonicalJson(receipt.payload)}`;
+  const sigValid = verifyBytes(
+    pinnedTrustAnchorPublicKeyPem,
+    signingInput,
+    receipt.networkSignature
+  );
   checks.push({
     id: 'network_signature',
     label: 'Network Ed25519 Signature',
     passed: sigValid,
+    status: sigValid ? 'PASS' : 'FAIL',
     detail: sigValid
       ? `Cryptographic signature verified against pinned anchor ${pinnedTrustAnchorFingerprint}`
       : 'Signature verification failed — receipt payload or signature was altered after issuance',
   });
 
-  // 4. Verify contribution signatures using participant public keys recorded in receipt
+  // 4. Verify contribution signatures & participant key identity bindings
   const agentKeyMap = new Map(
-    (receipt.payload?.participatingAgents ?? []).map((a) => [a.agentId, a.publicKeyPem])
+    receipt.payload.participatingAgents.map((a) => [a.agentId, a.publicKeyPem])
   );
-  let contribSigOk = true;
-  let contribDetail = '';
-  const contribs = receipt.payload?.contributions ?? [];
-  if (contribs.length === 0) {
-    contribSigOk = false;
-    contribDetail = 'Receipt contains zero signed agent contributions';
-  } else {
-    for (const c of contribs) {
-      const pubKey = agentKeyMap.get(c.agentId);
-      if (!pubKey || !verifyBytes(pubKey, c.contentHash, c.signature)) {
-        contribSigOk = false;
-        contribDetail = `Contribution ${c.id} (${c.stage}) failed Ed25519 authorship check`;
+  let contribStatus: 'PASS' | 'FAIL' = 'PASS';
+  let contribDetail = `All ${receipt.payload.contributions.length} agent contribution signature(s) match their respective public keys`;
+  for (const c of receipt.payload.contributions) {
+    const pubKey = agentKeyMap.get(c.agentId);
+    if (!pubKey || !verifyBytes(pubKey, c.contentHash, c.signature)) {
+      contribStatus = 'FAIL';
+      contribDetail = `Contribution ${c.id} (${c.stage}) failed Ed25519 authorship check`;
+      break;
+    }
+    if (knownContributionHashes) {
+      const expected = knownContributionHashes.get(c.id);
+      if (!expected) {
+        contribStatus = 'FAIL';
+        contribDetail = `Contribution ${c.id} does not exist in authoritative baseline`;
         break;
       }
-      if (knownContributionHashes && knownContributionHashes.has(c.id)) {
-        if (knownContributionHashes.get(c.id) !== c.contentHash) {
-          contribSigOk = false;
-          contribDetail = `Contribution ${c.id} hash diverges from stored ledger`;
-          break;
-        }
+      if (expected !== c.contentHash) {
+        contribStatus = 'FAIL';
+        contribDetail = `Contribution ${c.id} hash diverges from stored ledger`;
+        break;
       }
-    }
-    if (contribSigOk) {
-      contribDetail = `All ${contribs.length} agent contribution signature(s) match their respective public keys`;
     }
   }
   checks.push({
     id: 'contribution_integrity',
     label: 'Contribution Signature Integrity',
-    passed: contribSigOk,
+    passed: contribStatus === 'PASS',
+    status: contribStatus,
     detail: contribDetail,
   });
 
   // 5. Task input binding
-  const taskBindingOk =
-    !knownTaskInputHash || receipt.payload?.taskInputHash === knownTaskInputHash;
+  const taskBindingStatus: 'PASS' | 'FAIL' | 'NOT_CHECKED' = !knownTaskInputHash
+    ? 'NOT_CHECKED'
+    : receipt.payload.taskInputHash === knownTaskInputHash
+      ? 'PASS'
+      : 'FAIL';
   checks.push({
     id: 'task_binding',
     label: 'Task Input Hash Binding',
-    passed: taskBindingOk,
-    detail: taskBindingOk
-      ? knownTaskInputHash
+    passed: taskBindingStatus !== 'FAIL',
+    status: taskBindingStatus,
+    detail:
+      taskBindingStatus === 'PASS'
         ? 'Receipt taskInputHash matches original recorded procurement task'
-        : 'Task input hash present (no server baseline supplied for comparison)'
-      : 'Receipt taskInputHash does NOT match the original recorded procurement input',
+        : taskBindingStatus === 'FAIL'
+          ? 'Receipt taskInputHash does NOT match the original recorded procurement input'
+          : 'No server/bundle baseline supplied — task input binding NOT_CHECKED',
   });
 
-  // 6. Evidence hash validation
-  let evidenceOk = (receipt.payload?.evidenceHashes ?? []).length > 0;
-  let evidenceDetail = evidenceOk
-    ? `All ${receipt.payload.evidenceHashes.length} synthetic document digest(s) match recorded sources`
-    : 'Receipt contains no evidence document digests';
-  if (evidenceOk && knownEvidenceHashes) {
+  // 6. Full evidence reference set equality & digest recomputation
+  let evStatus: 'PASS' | 'FAIL' | 'NOT_CHECKED' = 'NOT_CHECKED';
+  let evDetail = 'No baseline evidence map supplied — evidence digests NOT_CHECKED';
+  if (knownEvidenceHashes) {
+    evStatus = 'PASS';
+    evDetail = `All ${receipt.payload.evidenceHashes.length} document reference(s) and SHA-256 digests match baseline`;
     for (const ev of receipt.payload.evidenceHashes) {
-      const expected = knownEvidenceHashes.get(ev.documentRef);
-      if (expected && expected !== ev.sha256) {
-        evidenceOk = false;
-        evidenceDetail = `Evidence digest mismatch for ${ev.documentRef}`;
+      if (!knownEvidenceHashes.has(ev.documentRef)) {
+        evStatus = 'FAIL';
+        evDetail = `Unknown evidence reference "${ev.documentRef}" not in authoritative baseline`;
         break;
+      }
+      if (knownEvidenceHashes.get(ev.documentRef) !== ev.sha256) {
+        evStatus = 'FAIL';
+        evDetail = `Evidence digest mismatch for ${ev.documentRef}`;
+        break;
+      }
+    }
+    if (evStatus === 'PASS') {
+      for (const expectedRef of knownEvidenceHashes.keys()) {
+        if (!evRefs.has(expectedRef)) {
+          evStatus = 'FAIL';
+          evDetail = `Missing mandatory evidence reference "${expectedRef}" from baseline`;
+          break;
+        }
       }
     }
   }
   checks.push({
     id: 'evidence_hashes',
-    label: 'Source Evidence Digest Check',
-    passed: evidenceOk,
-    detail: evidenceDetail,
+    label: 'Source Evidence Digest & Set Check',
+    passed: evStatus !== 'FAIL',
+    status: evStatus,
+    detail: evDetail,
   });
 
-  const overallValid = checks.every((c) => c.passed);
+  // 7. Final-result digest recomputation
+  const finalStatus: 'PASS' | 'FAIL' | 'NOT_CHECKED' = !knownFinalResultHash
+    ? 'NOT_CHECKED'
+    : receipt.payload.finalResultHash === knownFinalResultHash
+      ? 'PASS'
+      : 'FAIL';
+  checks.push({
+    id: 'final_result_hash',
+    label: 'Final Result Digest Check',
+    passed: finalStatus !== 'FAIL',
+    status: finalStatus,
+    detail:
+      finalStatus === 'PASS'
+        ? 'Recomputed finalResultHash matches committed result'
+        : finalStatus === 'FAIL'
+          ? 'Recomputed finalResultHash does NOT match receipt'
+          : 'No baseline final result supplied — finalResultHash NOT_CHECKED',
+  });
+
+  // 8. Reputation event references check
+  let repStatus: 'PASS' | 'FAIL' | 'NOT_CHECKED' = 'NOT_CHECKED';
+  let repDetail = 'No baseline reputation ledger supplied — reputationEventRefs NOT_CHECKED';
+  if (knownReputationEventIds) {
+    const missing = receipt.payload.reputationEventRefs.filter(
+      (id) => !knownReputationEventIds.has(id)
+    );
+    repStatus = missing.length === 0 ? 'PASS' : 'FAIL';
+    repDetail =
+      repStatus === 'PASS'
+        ? `All ${receipt.payload.reputationEventRefs.length} reputation event reference(s) match committed ledger`
+        : `Unknown/uncommitted reputationEventRefs: ${missing.join(', ')}`;
+  }
+  checks.push({
+    id: 'reputation_event_refs',
+    label: 'Reputation Event Reference Check',
+    passed: repStatus !== 'FAIL',
+    status: repStatus,
+    detail: repDetail,
+  });
+
+  const anyFailed = checks.some((c) => c.status === 'FAIL');
+  const anyUnchecked = checks.some((c) => c.status === 'NOT_CHECKED');
+  const verificationLevel: ReceiptVerificationLevel = anyFailed
+    ? 'INVALID'
+    : anyUnchecked
+      ? 'SIGNATURE_VERIFIED'
+      : 'FULLY_VERIFIED';
 
   return {
-    overallValid,
+    overallValid: !anyFailed,
+    verificationLevel,
     checks,
     trustAnchorExplanation:
       'Signatures prove cryptographic authorship and byte-level integrity relative to NEXORA’s pinned local network Ed25519 trust anchor. They do NOT independently guarantee real-world factual truth of external documents or real-world human identity of agent owners.',
     verifiedAgainstFingerprint: pinnedTrustAnchorFingerprint,
-    timestamp: new Date().toISOString(),
+    timestamp,
   };
 }

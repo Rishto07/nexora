@@ -412,28 +412,42 @@ test('emergency stop, cancellation, and credential revocation block finalization
     /CANCELLED/i
   );
 
-  // Credential revocation before finalization
+  // Credential revocation before finalization (use a dedicated probe verifier so AEGIS stays active!)
   resetNetwork();
   const s3 = makeReadyToFinalizeTask(42_000);
-  nexoraDb.updateAgentStatus(s3.verifier.id, 'revoked', 'TEST', 'Revoked before commit');
-  try {
-    assert.throws(
-      () =>
-        finalizeVerifiedTask({
-          taskId: s3.task.id,
-          verdict: s3.task.verification!,
-          expectedGrandTotalPaise: s3.truth.recommendedSupplier?.grandTotalPaise ?? null,
-          orchestratorAgent: s3.logos,
-          researcherAgent: s3.researcher,
-          verifierAgent: s3.verifier,
-          verifierArtifact: s3.vArt,
-          researcherArtifact: s3.rArt,
-        }),
-      /revoked/i
-    );
-  } finally {
-    nexoraDb.updateAgentStatus(s3.verifier.id, 'active', 'TEST', 'Restore for remaining tests');
-  }
+  const revVerifier = nexoraDb.createAgentWithKey({
+    name: 'REV_VERIFIER_P03',
+    roleTitle: 'Throwaway Verifier',
+    description: 'Dedicated verifier for permanent revocation test',
+    ownerId: 'owner_veritas_audit',
+    capabilities: ['independent_verification'],
+    scopes: ['evidence.read', 'result.verify', 'contribution.submit'],
+    modelProvider: 'Test',
+    modelName: 'deterministic-test',
+    categories: ['procurement'],
+    reputation: 50,
+    isAdversarial: false,
+  });
+  nexoraDb.updateAgentStatus(revVerifier.id, 'revoked', 'TEST', 'Permanently revoked before commit');
+  assert.throws(
+    () =>
+      finalizeVerifiedTask({
+        taskId: s3.task.id,
+        verdict: s3.task.verification!,
+        expectedGrandTotalPaise: s3.truth.recommendedSupplier?.grandTotalPaise ?? null,
+        orchestratorAgent: s3.logos,
+        researcherAgent: s3.researcher,
+        verifierAgent: revVerifier,
+        verifierArtifact: s3.vArt,
+        researcherArtifact: s3.rArt,
+      }),
+    /revoked/i
+  );
+  // Confirm permanently revoked credential cannot be reactivated
+  assert.throws(
+    () => nexoraDb.updateAgentStatus(revVerifier.id, 'active', 'TEST', 'Attempt reactivate'),
+    /permanently revoked/i
+  );
 });
 
 test('Phantom Swarm (A–H) and False Prophet attacks both PASS with zero unauthorized positive rewards', () => {

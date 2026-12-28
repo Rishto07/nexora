@@ -115,12 +115,17 @@ export interface EnvelopeVerificationResult {
     | 'INVALID_PROTOCOL'
     | 'INVALID_SIZE'
     | 'UNKNOWN_SENDER'
+    | 'UNKNOWN_RECIPIENT'
     | 'AGENT_REVOKED'
     | 'AGENT_SUSPENDED'
+    | 'RECIPIENT_REVOKED'
+    | 'RECIPIENT_SUSPENDED'
     | 'INVALID_SCOPE'
     | 'EXPIRED_MESSAGE'
+    | 'LIFETIME_EXCEEDED'
     | 'FUTURE_TIMESTAMP'
     | 'REPLAYED_NONCE'
+    | 'DUPLICATE_MESSAGE_ID'
     | 'PAYLOAD_HASH_MISMATCH'
     | 'SIGNATURE_INVALID'
     | 'MALFORMED_PAYLOAD'
@@ -395,17 +400,43 @@ export interface ProofOfCollaborationReceipt {
   embeddedTrustAnchorPublicKeyPem?: string;
 }
 
+export type ReceiptVerificationLevel =
+  | 'INVALID'
+  | 'SIGNATURE_VERIFIED'
+  | 'FULLY_VERIFIED';
+
 export interface ReceiptVerificationReport {
   overallValid: boolean;
+  verificationLevel?: ReceiptVerificationLevel;
   checks: Array<{
     id: string;
     label: string;
     passed: boolean;
+    status?: 'PASS' | 'FAIL' | 'NOT_CHECKED';
     detail: string;
   }>;
   trustAnchorExplanation: string;
   verifiedAgainstFingerprint: string;
   timestamp: string;
+}
+
+export interface PortableVerificationBundle {
+  bundleVersion: 'nexora.omega.bundle.v1';
+  receipt: ProofOfCollaborationReceipt;
+  taskInput: {
+    taskId: string;
+    requirements: ProcurementRequirements;
+    suppliers: SupplierQuotation[];
+  };
+  contributions: ContributionArtifact[];
+  verdict: VerificationVerdict | null;
+  finalResult: {
+    recommendedSupplierId: string | null;
+    calculations: SupplierCostCalculation[];
+  };
+  reputationEvents: ReputationEvent[];
+  trustAnchorFingerprint: string;
+  exportedAt: string;
 }
 
 export interface AttackSubTestResult {

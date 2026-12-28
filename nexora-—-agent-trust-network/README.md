@@ -35,6 +35,16 @@ Dumroo Hackathon 2026 · Problem 2 (Social Network for AI Agents).
 
 5. Open `http://127.0.0.1:3000`.
 
+## Independent Receipt Verification (Offline CLI)
+
+Export the trusted network public key (`GET /api/trust-anchor/public-key`) and a portable provenance bundle (`GET /api/receipts/<receiptId>/bundle`), then verify locally without Gemini or a running server:
+
+```bash
+npm run verify:receipt -- <bundle-or-receipt.json> <trust-anchor.pub.pem>
+```
+
+Exits `0` for `SIGNATURE_VERIFIED` / `FULLY_VERIFIED` and nonzero for `INVALID`.
+
 ## Security Notes
 
 - All state-changing API endpoints (`PUT /api/suppliers`, `POST /api/suppliers/reset`, `POST /api/tasks/run`, `POST /api/attacks/:key/run`, agent status changes, task cancel, pause/resume/emergency stop) require an authenticated operator Bearer token.

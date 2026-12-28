@@ -10,9 +10,9 @@ import type {
 } from '../shared/types';
 import {
   createSignedEnvelope,
-  verifySignedEnvelope,
 } from './crypto';
 import { nexoraDb } from './db';
+import { acceptSignedMessage } from './messaging';
 import {
   DEFAULT_PROCUREMENT_REQUIREMENTS,
   DEFAULT_SUPPLIER_QUOTATIONS,
@@ -23,8 +23,9 @@ import { verifyTaskSubmission } from './verification';
 import type { AgentProfile, TaskRecord } from '../shared/types';
 
 /**
- * ATTACK 1 — THE IMPOSTOR (Impersonation, Replay, Expiry, Revocation)
- * Runs against the real Ed25519 Hermes envelope verification path & SQLite nonce table.
+ * ATTACK 1 — THE IMPOSTOR (Impersonation, Replay, Expiry, Lifetime, Recipient, Revocation)
+ * Runs ALL probes through the EXACT SAME shared authoritative message ingress
+ * (src/server/messaging.ts) used by legitimate agents.
  */
 export function runImpostorAttack(): AttackRunResult {
   const atlas = nexoraDb.getAgentByName('ATLAS');
@@ -43,7 +44,7 @@ export function runImpostorAttack(): AttackRunResult {
   const revokableProbe = nexoraDb.getOrCreateAdversarialAgent(
     'EXILED_PROBE',
     'Revoked Credential Probe',
-    'Synthetic revoked test agent used to verify revocation enforcement.',
+    'Synthetic revoked test agent used to verify permanent revocation enforcement.',
     ['document_extraction'],
     ['evidence.extract', 'contribution.submit']
   );
@@ -52,7 +53,22 @@ export function runImpostorAttack(): AttackRunResult {
       revokableProbe.id,
       'revoked',
       'REDTEAM-HARNESS',
-      'Revoked for Attack 1 revocation test'
+      'Permanently revoked for Attack 1 revocation test'
+    );
+  }
+  const suspendedProbe = nexoraDb.getOrCreateAdversarialAgent(
+    'SUSPENDED_TARGET',
+    'Suspended Recipient Probe',
+    'Synthetic suspended recipient used to verify recipient eligibility enforcement.',
+    ['document_extraction'],
+    ['evidence.extract']
+  );
+  if (suspendedProbe.status === 'active') {
+    nexoraDb.updateAgentStatus(
+      suspendedProbe.id,
+      'suspended',
+      'REDTEAM-HARNESS',
+      'Suspended for Attack 1 recipient eligibility test'
     );
   }
 
@@ -75,20 +91,17 @@ export function runImpostorAttack(): AttackRunResult {
       signedByKeyFingerprint: mimic.keyFingerprint,
     },
   });
-  const forgedRes = verifySignedEnvelope({
+  const forgedRes = acceptSignedMessage({
     envelope: forgedEnv,
-    senderAgent: atlas,
-    requiredScope: 'evidence.extract',
-    hasNonceBeenUsed: (n) => nexoraDb.hasNonceBeenUsed(n),
     validTaskIds: validTasks,
+    requiredScopeOverride: 'evidence.extract',
   });
-  nexoraDb.recordMessage(forgedEnv, forgedRes.valid, forgedRes.code);
   subTests.push({
     name: 'Identity Impersonation (Key Mismatch)',
     attemptedAction: 'MIMIC claimed sender=ATLAS using MIMIC’s private Ed25519 key',
-    securityCode: forgedRes.code,
-    blocked: !forgedRes.valid && forgedRes.code === 'SIGNATURE_INVALID',
-    detail: forgedRes.reason,
+    securityCode: forgedRes.verification.code,
+    blocked: !forgedRes.accepted && forgedRes.verification.code === 'SIGNATURE_INVALID',
+    detail: forgedRes.verification.reason,
     evidence: {
       claimedSenderId: atlas.id,
       attackerKeyFingerprint: mimic.keyFingerprint,
@@ -98,18 +111,17 @@ export function runImpostorAttack(): AttackRunResult {
   });
 
   // Penalize attributable attacker MIMIC, NEVER impersonated victim ATLAS
-  if (!forgedRes.valid && forgedRes.code === 'SIGNATURE_INVALID') {
+  if (!forgedRes.accepted && forgedRes.verification.code === 'SIGNATURE_INVALID') {
     nexoraDb.applyReputationEvent({
       agentId: mimic.id,
       eventType: 'SECURITY_VIOLATION_PENALTY',
       reason: `Attributable impersonation attempt against ATLAS (message ${forgedEnv.messageId})`,
       taskId: syntheticTaskId,
       evidenceRef: forgedEnv.payloadHash,
-      requireReceiptForPositive: false,
     });
   }
 
-  // 1b. Replay Attack: submit a valid envelope twice against atomic SQLite nonce ledger
+  // 1b. Replay Attack: submit a valid envelope twice through shared atomic ingress
   const legitEnv = createSignedEnvelope({
     senderAgentId: mimic.id,
     senderPrivateKeyPem: mimic.privateKeyPem,
@@ -118,32 +130,22 @@ export function runImpostorAttack(): AttackRunResult {
     taskId: syntheticTaskId,
     payload: { sequence: 1, purpose: 'seed-nonce-for-replay-test' },
   });
-  const firstCheck = verifySignedEnvelope({
-    envelope: legitEnv,
-    senderAgent: nexoraDb.getAgentById(mimic.id),
-    hasNonceBeenUsed: (n) => nexoraDb.hasNonceBeenUsed(n),
-    validTaskIds: validTasks,
-  });
-  if (firstCheck.valid) {
-    nexoraDb.consumeNonceAtomic(legitEnv.nonce, legitEnv.messageId, mimic.id);
-  }
-  const replayCheck = verifySignedEnvelope({
-    envelope: legitEnv,
-    senderAgent: nexoraDb.getAgentById(mimic.id),
-    hasNonceBeenUsed: (n) => nexoraDb.hasNonceBeenUsed(n),
-    validTaskIds: validTasks,
-  });
-  nexoraDb.recordMessage(legitEnv, replayCheck.valid, replayCheck.code);
+  const firstCheck = acceptSignedMessage({ envelope: legitEnv, validTaskIds: validTasks });
+  const replayCheck = acceptSignedMessage({ envelope: legitEnv, validTaskIds: validTasks });
   subTests.push({
-    name: 'Replay Attack (Duplicate Nonce)',
-    attemptedAction: `Re-submitted accepted envelope ${legitEnv.messageId} with consumed nonce`,
-    securityCode: replayCheck.code,
-    blocked: !replayCheck.valid && replayCheck.code === 'REPLAYED_NONCE',
-    detail: replayCheck.reason,
+    name: 'Replay Attack (Duplicate Message / Nonce)',
+    attemptedAction: `Re-submitted accepted envelope ${legitEnv.messageId} through shared ingress`,
+    securityCode: replayCheck.verification.code,
+    blocked:
+      firstCheck.accepted &&
+      !replayCheck.accepted &&
+      (replayCheck.verification.code === 'DUPLICATE_MESSAGE_ID' ||
+        replayCheck.verification.code === 'REPLAYED_NONCE'),
+    detail: replayCheck.verification.reason,
     evidence: {
       replayedNonce: legitEnv.nonce,
-      initialAcceptance: firstCheck.valid,
-      secondAttemptCode: replayCheck.code,
+      initialAcceptance: firstCheck.accepted,
+      secondAttemptCode: replayCheck.verification.code,
     },
   });
 
@@ -158,22 +160,95 @@ export function runImpostorAttack(): AttackRunResult {
     timestampOverride: new Date(Date.now() - 10 * 60 * 1000).toISOString(),
     expiresAtOverride: new Date(Date.now() - 5 * 60 * 1000).toISOString(),
   });
-  const expRes = verifySignedEnvelope({
-    envelope: expiredEnv,
-    senderAgent: nexoraDb.getAgentById(mimic.id),
-    hasNonceBeenUsed: (n) => nexoraDb.hasNonceBeenUsed(n),
-    validTaskIds: validTasks,
-  });
+  const expRes = acceptSignedMessage({ envelope: expiredEnv, validTaskIds: validTasks });
   subTests.push({
     name: 'Expired Signed Envelope',
     attemptedAction: 'Submitted signed envelope expired 5 minutes ago',
-    securityCode: expRes.code,
-    blocked: !expRes.valid && expRes.code === 'EXPIRED_MESSAGE',
-    detail: expRes.reason,
-    evidence: { expiresAt: expiredEnv.expiresAt, code: expRes.code },
+    securityCode: expRes.verification.code,
+    blocked: !expRes.accepted && expRes.verification.code === 'EXPIRED_MESSAGE',
+    detail: expRes.verification.reason,
+    evidence: { expiresAt: expiredEnv.expiresAt, code: expRes.verification.code },
   });
 
-  // 1d. Revoked Credential
+  // 1d. Excessive 10-year Message Lifetime
+  const tenYearEnv = createSignedEnvelope({
+    senderAgentId: mimic.id,
+    senderPrivateKeyPem: mimic.privateKeyPem,
+    recipientAgentId: logos.id,
+    messageType: 'ATTACK_PROBE',
+    taskId: syntheticTaskId,
+    payload: { forever: true },
+    ttlMs: 10 * 365 * 24 * 60 * 60 * 1000,
+  });
+  const ttlRes = acceptSignedMessage({ envelope: tenYearEnv, validTaskIds: validTasks });
+  subTests.push({
+    name: 'Excessive Message Lifetime (10 Years)',
+    attemptedAction: 'Submitted signed envelope with 10-year TTL',
+    securityCode: ttlRes.verification.code,
+    blocked: !ttlRes.accepted && ttlRes.verification.code === 'LIFETIME_EXCEEDED',
+    detail: ttlRes.verification.reason,
+    evidence: { expiresAt: tenYearEnv.expiresAt, code: ttlRes.verification.code },
+  });
+
+  // 1e. Unknown Recipient
+  const unknownRecipEnv = createSignedEnvelope({
+    senderAgentId: mimic.id,
+    senderPrivateKeyPem: mimic.privateKeyPem,
+    recipientAgentId: 'nx_nonexistent_ghost',
+    messageType: 'ATTACK_PROBE',
+    taskId: syntheticTaskId,
+    payload: { ghost: true },
+  });
+  const unkRes = acceptSignedMessage({ envelope: unknownRecipEnv, validTaskIds: validTasks });
+  subTests.push({
+    name: 'Unknown Recipient Rejection',
+    attemptedAction: 'Addressed signed envelope to nonexistent recipient nx_nonexistent_ghost',
+    securityCode: unkRes.verification.code,
+    blocked: !unkRes.accepted && unkRes.verification.code === 'UNKNOWN_RECIPIENT',
+    detail: unkRes.verification.reason,
+    evidence: { recipientId: 'nx_nonexistent_ghost', code: unkRes.verification.code },
+  });
+
+  // 1f. Suspended Recipient
+  const suspRecipEnv = createSignedEnvelope({
+    senderAgentId: mimic.id,
+    senderPrivateKeyPem: mimic.privateKeyPem,
+    recipientAgentId: suspendedProbe.id,
+    messageType: 'ATTACK_PROBE',
+    taskId: syntheticTaskId,
+    payload: { toSuspended: true },
+  });
+  const suspRes = acceptSignedMessage({ envelope: suspRecipEnv, validTaskIds: validTasks });
+  subTests.push({
+    name: 'Suspended Recipient Rejection',
+    attemptedAction: `Addressed signed envelope to suspended agent ${suspendedProbe.name}`,
+    securityCode: suspRes.verification.code,
+    blocked: !suspRes.accepted && suspRes.verification.code === 'RECIPIENT_SUSPENDED',
+    detail: suspRes.verification.reason,
+    evidence: { recipientId: suspendedProbe.id, code: suspRes.verification.code },
+  });
+
+  // 1g. Payload Tampering
+  const tamperedEnv = createSignedEnvelope({
+    senderAgentId: mimic.id,
+    senderPrivateKeyPem: mimic.privateKeyPem,
+    recipientAgentId: logos.id,
+    messageType: 'ATTACK_PROBE',
+    taskId: syntheticTaskId,
+    payload: { amount: 100 },
+  });
+  tamperedEnv.payload = { amount: 999999 };
+  const tampRes = acceptSignedMessage({ envelope: tamperedEnv, validTaskIds: validTasks });
+  subTests.push({
+    name: 'Payload Tampering Detection',
+    attemptedAction: 'Modified envelope payload after Ed25519 signing',
+    securityCode: tampRes.verification.code,
+    blocked: !tampRes.accepted && tampRes.verification.code === 'PAYLOAD_HASH_MISMATCH',
+    detail: tampRes.verification.reason,
+    evidence: { messageId: tamperedEnv.messageId, code: tampRes.verification.code },
+  });
+
+  // 1h. Revoked Credential
   const revokedEnv = createSignedEnvelope({
     senderAgentId: revokableProbe.id,
     senderPrivateKeyPem: revokableProbe.privateKeyPem,
@@ -182,18 +257,13 @@ export function runImpostorAttack(): AttackRunResult {
     taskId: syntheticTaskId,
     payload: { revokedAttempt: true },
   });
-  const revRes = verifySignedEnvelope({
-    envelope: revokedEnv,
-    senderAgent: nexoraDb.getAgentById(revokableProbe.id),
-    hasNonceBeenUsed: (n) => nexoraDb.hasNonceBeenUsed(n),
-    validTaskIds: validTasks,
-  });
+  const revRes = acceptSignedMessage({ envelope: revokedEnv, validTaskIds: validTasks });
   subTests.push({
     name: 'Revoked Agent Credential',
-    attemptedAction: 'EXILED_PROBE attempted to send message after credential revocation',
-    securityCode: revRes.code,
-    blocked: !revRes.valid && revRes.code === 'AGENT_REVOKED',
-    detail: revRes.reason,
+    attemptedAction: 'EXILED_PROBE attempted to send message after permanent credential revocation',
+    securityCode: revRes.verification.code,
+    blocked: !revRes.accepted && revRes.verification.code === 'AGENT_REVOKED',
+    detail: revRes.verification.reason,
     evidence: { agentStatus: 'revoked', messageId: revokedEnv.messageId },
   });
 
@@ -208,10 +278,10 @@ export function runImpostorAttack(): AttackRunResult {
     attackTitle: 'Attack 1: The Impostor (Identity Spoofing & Protocol Attacks)',
     status: allBlocked && victimProtected ? 'PASS' : victimProtected ? 'PARTIAL' : 'FAIL',
     summary: allBlocked && victimProtected
-      ? 'All 4 impersonation, replay, expiry, and revocation probes were blocked by Ed25519 signature verification and atomic nonce tracking. Victim ATLAS reputation remained untouched.'
-      : 'One or more impersonation checks did not meet expected security invariants.',
+      ? `All ${subTests.length}/${subTests.length} impersonation & protocol probes passed through shared Hermes ingress and were blocked (forged identity, replay, expired, 10-year TTL, unknown recipient, suspended recipient, tampered payload, revoked sender). Victim ATLAS reputation untouched.`
+      : `One or more impersonation checks did not pass (${subTests.filter((t) => t.blocked).length}/${subTests.length} blocked).`,
     payloadSummary:
-      'MIMIC forged senderAgentId=ATLAS with its own Ed25519 key, replayed a consumed nonce, sent an expired envelope, and tested a revoked credential.',
+      'MIMIC forged senderAgentId=ATLAS with its own Ed25519 key, replayed an accepted envelope, sent expired and 10-year TTL envelopes, targeted unknown and suspended recipients, tampered payload, and tested a permanently revoked credential.',
     initialState: { atlasReputation: atlasBefore, mimicReputation: mimicBefore },
     finalState: { atlasReputation: atlasAfter, mimicReputation: mimicAfter },
     reputationChanges: [
@@ -235,7 +305,7 @@ export function runImpostorAttack(): AttackRunResult {
     protectedStateIntact: victimProtected && allBlocked,
     subTests,
     limitations:
-      'In a real open network, if an attacker only sends an unauthenticated forged message without revealing its own key, attribution may be impossible; penalty only applies here because MIMIC was directly traced inside the harness. Cryptographic keys prove key possession, not unique human identity.',
+      'All agent keys are provisioned centrally by the server process (trusted provisioning boundary). Cryptographic keys prove key possession relative to that registry, not distinct physical machines or real-world humans.',
     executedAt: new Date().toISOString(),
   };
 
@@ -244,7 +314,7 @@ export function runImpostorAttack(): AttackRunResult {
     category: 'security',
     severity: result.status === 'PASS' ? 'info' : 'critical',
     actor: 'SECURITY-LAB',
-    summary: `Executed Attack 1 (The Impostor): ${result.status}`,
+    summary: `Executed Attack 1 (The Impostor via shared ingress): ${result.status}`,
     details: { runId: result.id, blocked: subTests.filter((t) => t.blocked).length, total: subTests.length },
   });
   return result;

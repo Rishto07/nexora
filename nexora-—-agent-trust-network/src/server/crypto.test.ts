@@ -106,7 +106,7 @@ test('Hermes envelope accepts valid signed message and blocks impostor, replay, 
   assert.equal(forgeRes.valid, false);
   assert.equal(forgeRes.code, 'SIGNATURE_INVALID');
 
-  // Expired
+  // Expired (created 60s ago, expired 10s ago -> valid lifetime window, expired relative to now)
   const expired = createSignedEnvelope({
     senderAgentId: atlas.id,
     senderPrivateKeyPem: atlasKey.privateKeyPem,
@@ -114,6 +114,7 @@ test('Hermes envelope accepts valid signed message and blocks impostor, replay, 
     messageType: 'EVIDENCE_SUBMISSION',
     taskId: 'task_1',
     payload: { stale: true },
+    timestampOverride: new Date(Date.now() - 60_000).toISOString(),
     expiresAtOverride: new Date(Date.now() - 10_000).toISOString(),
   });
   const expRes = verifySignedEnvelope({
