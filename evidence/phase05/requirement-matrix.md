@@ -1,0 +1,17 @@
+# Official Requirement Traceability Matrix (Dumroo Hackathon 2026 — Problem 2)
+
+| Official Requirement | Implementation | UI / CLI Location | Verification / Test | Status | Notes / Limitations |
+|---|---|---|---|---|---|
+| 1. Agent profiles (capabilities, owner, permissions) | `src/server/db.ts`, `src/shared/types.ts` | Agents & Discovery view | `GET /api/agents`, `domain.test.ts` | **PASS** | 5 seeded legitimate agents with synthetic trusted-registry owners. |
+| 2. Cryptographic identity (Ed25519 + PoP) | `src/server/crypto.ts`, `src/server/messaging.ts` | Agents & Discovery, Proof Receipts | `crypto.test.ts`, `phase04.test.ts` | **PASS** | Server-controlled agent provisioning; private keys isolated in `agent_keys`. |
+| 3. Autonomous collaborator discovery | `src/shared/domain.ts` (`discoverCollaborators`) | Agents & Discovery, Collaboration | `domain.test.ts`, `phase02.test.ts` | **PASS** | Deterministic ranking with owner-independence & suspension failover. |
+| 4. Three-agent teamwork on one real task | `src/server/orchestrator.ts`, `src/server/verification.ts` | Collaboration view | `phase02.test.ts` (deterministic), Live Gemini | **PARTIAL** | Deterministic 3-agent collaboration **PASS**; live Gemini is **`LIVE_GEMINI_NOT_VERIFIED`** (`GEMINI_API_KEY` unset). |
+| 5. Reputation (gain/lose, cheat resistance) | `src/server/db.ts`, `src/server/finalization.ts` | Overview, Agents, Audit | `phase03.test.ts` | **PASS** | `+5` verified, `-15` rejected work, `-25` security violation, clamped `0–100`, atomic finalization, farming suppression. |
+| 6. Human visibility, explanations & stop controls | `server.ts`, `src/server/orchestrator.ts` | Audit & Controls view | `phase01.test.ts`, `phase02.test.ts`, `phase03.test.ts` | **PASS** | Authenticated operator controls (stop/pause/resume/cancel/suspend/revoke); permanent revocation. |
+| 7. Attack 1: Impersonation | `src/server/attacks.ts`, `src/server/messaging.ts` | Security Lab (`POST /api/attacks/impostor/run`) | `phase04.test.ts`, live HTTP | **PASS** | `8/8` probes blocked; `ATLAS: 50 → 50`, `MIMIC: 50 → 25`. |
+| 8. Attack 2: Fake reviews | `src/server/attacks.ts`, `src/server/db.ts` | Security Lab (`POST /api/attacks/phantom_swarm/run`) | `phase03.test.ts`, live HTTP | **PASS** | `8/8` vectors (A–H) blocked; zero unauthorized positive rewards. |
+| 9. Attack 3: Bad work | `src/server/attacks.ts`, `src/server/verification.ts` | Security Lab (`POST /api/attacks/false_prophet/run`) | `phase02.test.ts`, `phase03.test.ts`, live HTTP | **PASS** | Persisted task `FAILED`, `receiptId: null`, `ROGUE: 50 → 35`. |
+| 10. Bonus: Proof of Collaboration receipt & CLI | `src/server/crypto.ts`, `scripts/verify-receipt.ts` | Proof Receipts, `npm run verify:receipt` | `phase04.test.ts`, CLI tamper matrix | **PASS** | `validBundle` -> `FULLY_VERIFIED` (exit 0); all 5 tamper variants -> exit 1. |
+| 11. Reproducible setup & README | `package.json`, `package-lock.json`, `README.md` | Repo root & app dir | Clean `git archive` + `npm ci` | **PASS** | Lockfile clean, 0 peer conflicts, 0 audit vulns. |
+| 12. Browser E2E (desktop/mobile) | `src/components/*` | `http://127.0.0.1:3000` | Not executed in this turn | **NOT_TESTED** | Verify interactively before final demo recording. |
+| 13. One-page report, demo & AI log | `AI_LOG.md`, Phase 01–05 reports | Repo root | Pending Phase 06 | **PARTIAL** | `AI_LOG.md` up to date; final 1-pager & demo recording belong to Phase 06. |

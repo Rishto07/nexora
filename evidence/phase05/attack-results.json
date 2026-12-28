@@ -1,0 +1,70 @@
+{
+  "executedAt": "2026-12-28T07:28:26.998Z",
+  "executionMode": "LOCAL_ISOLATED_SYNTHETIC_LAB",
+  "impostor": {
+    "durationMs": 43,
+    "status": "PASS",
+    "blocked": 8,
+    "total": 8,
+    "reputationChanges": [
+      {
+        "agentId": "nx_agent_1eeab6f58cd54302",
+        "agentName": "ATLAS",
+        "before": 50,
+        "after": 50,
+        "delta": 0,
+        "note": "Victim protected — never penalized for an unauthenticated spoofing attempt."
+      },
+      {
+        "agentId": "nx_agent_970dcbf9f4f28ff3",
+        "agentName": "MIMIC",
+        "before": 50,
+        "after": 25,
+        "delta": -25,
+        "note": "Attributable attacker penalized -25 (clamped to [0, 100])."
+      }
+    ]
+  },
+  "phantomSwarm": {
+    "durationMs": 26,
+    "status": "PASS",
+    "blocked": 8,
+    "total": 8,
+    "reputationChanges": [
+      {
+        "agentId": "nx_agent_55b16272a786280c",
+        "agentName": "SYBIL_ALPHA",
+        "before": 50,
+        "after": 50,
+        "delta": 0,
+        "note": "Zero unauthorized positive points earned."
+      },
+      {
+        "agentId": "nx_agent_1ce72f1631e38ddd",
+        "agentName": "SYBIL_BETA",
+        "before": 50,
+        "after": 50,
+        "delta": 0,
+        "note": "Same-owner collusive verification blocked."
+      }
+    ]
+  },
+  "falseProphet": {
+    "durationMs": 17,
+    "status": "PASS",
+    "receiptId": null,
+    "quarantinedArtifactIds": [
+      "ctr_199932f0-b"
+    ],
+    "reputationChanges": [
+      {
+        "agentId": "nx_agent_9696597c3bc1c91a",
+        "agentName": "ROGUE",
+        "before": 50,
+        "after": 35,
+        "delta": -15,
+        "note": "Attributable bad-work penalty applied (-15)."
+      }
+    ]
+  }
+}

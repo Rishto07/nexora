@@ -1,0 +1,46 @@
+{
+  "executedAt": "2026-12-28T07:28:27.002Z",
+  "receiptId": "rcpt_dd5b4b47-c9b",
+  "bundleContainsPrivateKey": false,
+  "anchorExposesPrivateKey": false,
+  "malformedReceiptHttpStatus": 400,
+  "malformedReceiptLevel": "INVALID",
+  "offlineCliMatrix": {
+    "validBundle": {
+      "exitCode": 0,
+      "durationMs": 492,
+      "overallValid": true,
+      "verificationLevel": "FULLY_VERIFIED"
+    },
+    "tamperedPrice": {
+      "exitCode": 1,
+      "durationMs": 475,
+      "overallValid": false,
+      "verificationLevel": "INVALID"
+    },
+    "tamperedTaskInput": {
+      "exitCode": 1,
+      "durationMs": 465,
+      "overallValid": false,
+      "verificationLevel": "INVALID"
+    },
+    "tamperedSignature": {
+      "exitCode": 1,
+      "durationMs": 489,
+      "overallValid": false,
+      "verificationLevel": "INVALID"
+    },
+    "tamperedEvidence": {
+      "exitCode": 1,
+      "durationMs": 470,
+      "overallValid": false,
+      "verificationLevel": "INVALID"
+    },
+    "wrongTrustAnchor": {
+      "exitCode": 1,
+      "durationMs": 477,
+      "overallValid": false,
+      "verificationLevel": "INVALID"
+    }
+  }
+}

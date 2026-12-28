@@ -1,0 +1,21 @@
+{
+  "executedAt": "2026-12-28T07:28:27.016Z",
+  "startupMs": 1168,
+  "unauthenticatedAttackHttpStatus": 401,
+  "health": {
+    "ok": true,
+    "geminiConfigured": false,
+    "model": "gemini-3.5-flash-lite"
+  },
+  "persistenceCheck": {
+    "restartStartupMs": 1006,
+    "agentsCountPreserved": true,
+    "emergencyStopPreserved": true,
+    "attackRunsPersisted": true,
+    "receiptsPersisted": true,
+    "reputationEventsPersisted": true,
+    "auditEventsPersisted": true
+  },
+  "attacksPassed": true,
+  "cliTamperMatrixPassed": true
+}

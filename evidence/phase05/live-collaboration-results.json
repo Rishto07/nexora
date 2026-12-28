@@ -1,0 +1,7 @@
+{
+  "checkedAt": "2026-12-28T07:28:27.003Z",
+  "status": "LIVE_GEMINI_NOT_VERIFIED",
+  "geminiApiKeyPresent": false,
+  "reason": "GEMINI_API_KEY is unset in the execution environment; deterministic collaboration is verified separately in automated tests.",
+  "deterministicVerifiedInTestSuite": true
+}
