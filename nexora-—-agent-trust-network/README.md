@@ -54,11 +54,12 @@ npm run verify:receipt -- <bundle-or-receipt.json> <trust-anchor.pub.pem>
 
 Exits `0` for `SIGNATURE_VERIFIED` / `FULLY_VERIFIED` and `1` for `INVALID`.
 
-## Execution Modes & Current Status
+## Execution Modes & Verified Status
 
-- **`DETERMINISTIC_DEMO` (no API key required):** Select **Mode: DETERMINISTIC_DEMO** inside the **Collaboration** view (or pass `"executionMode": "DETERMINISTIC_DEMO"` to `POST /api/tasks/run`). Runs the real 3-agent identity, discovery, signed Hermes ingress, 12-invariant verification, reputation, atomic finalization, and receipt pipeline with zero hardcoded winners and zero live-model claims.
-- **`LIVE_GEMINI`:** Requires your own real `GEMINI_API_KEY` in `.env.local` (placeholder keys are rejected; **`LIVE_GEMINI_NOT_VERIFIED`** in the automated build environment).
-- **Automated test suite:** `40/40` passing (`npm test`), strict TypeScript `0` errors (`npm run lint`), Vite build `0` warnings (`npm run build`), `npm audit --omit=dev` `0` vulnerabilities.
+- **`LIVE_GEMINI` (`LIVE_GEMINI_VERIFIED`):** Set your own real `GEMINI_API_KEY` in `nexora-—-agent-trust-network/.env.local` (never commit it) and select **Mode: LIVE_GEMINI** inside **Collaboration**. Placeholder keys are rejected. Previously measured live run `tsk_1a6a0ecd-f` completed on `gemini-3.5-flash-lite` (`3/3` calls, `0` retries, `26,467ms`, `isLiveGemini: true`, receipt `rcpt_a9f726f0-6c7`, offline CLI `FULLY_VERIFIED`, `LOGOS 50→55`, `ATLAS 50→55`, `AEGIS 55→60`).
+- **`DETERMINISTIC_DEMO` (no API key required):** Select **Mode: DETERMINISTIC_DEMO** inside the **Collaboration** view (or pass `"executionMode": "DETERMINISTIC_DEMO"` to `POST /api/tasks/run`). Runs the exact same real 3-agent identity, discovery, signed Hermes ingress, 12-invariant verification, reputation, atomic finalization, and receipt pipeline with zero hardcoded winners and zero live-model claims.
+- **Verified engineering baseline:** `40/40` tests pass (`npm test`), strict TypeScript `0` errors (`npm run lint`), Vite build `1,671` modules / `0` warnings (`npm run build`), `npm audit --omit=dev` `0` vulnerabilities, `21/21` receipt tamper mutations rejected (`exit 1`), desktop (`1440×900`) `8/8` browser E2E PASS, mobile (`390×844`) zero page-level horizontal overflow.
+- **Working directory note:** All `npm` commands run from the nested directory `nexora-—-agent-trust-network/`.
 
 ## Key Documents
 

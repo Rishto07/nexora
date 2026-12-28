@@ -62,3 +62,9 @@ Chronological record of actual engineering mistakes found, changes made, and rej
 - **Torture test:** Verified `PHANTOM_SWARM` on fresh DB leaves ordinary agents uncontaminated, ordinary `DETERMINISTIC_DEMO` 3-agent collaboration completes with `isLiveGemini: false`, adaptive failover selects `VERA` when `AEGIS` is suspended, no-verifier fails closed (`FAILED`, `receiptId: null`), and **all 17/17** tampered receipt bundle variants are rejected by `scripts/verify-receipt.ts` while the valid bundle returns `FULLY_VERIFIED` (exit `0`).
 - **One-page PDF visually caught & fixed:** First render of `SUBMISSION_ONE_PAGE.pdf` spilled 2 lines onto page 2 (`page_count="2"`); adjusted typography/margins and re-rendered to a verified **`page_count="1"`** PDF (`157,492` bytes).
 - **Release docs:** Created `FINAL_DEMO_SCRIPT.md`, `DEMO_RECORDING_CHECKLIST.md`, `FINALIST_DEFENSE.md`, and `PHASE_08_09_10_FINAL_APEX_DOOMSDAY.md`. Built clean `nexora-dumroo-final-submission.zip`.
+
+## Operation Final Crown — Synchronized Release (28 Dec 2026)
+
+- Synchronized `README.md`, `SUBMISSION.md`, `SUBMISSION_ONE_PAGE.html`, `SUBMISSION_ONE_PAGE.pdf` (verified exact 1 page), `FINALIST_DEFENSE.md`, and `SUBMISSION_CHECKLIST.md` with the verified `LIVE_GEMINI_VERIFIED` run (`tsk_1a6a0ecd-f`, `gemini-3.5-flash-lite`, `3/3` calls, `0` retries, `26,467ms`, `rcpt_a9f726f0-6c7`, `FULLY_VERIFIED`), `40/40` tests, `21/21` receipt tamper mutations rejected, and mobile overflow fix (`730e3a1`).
+- Organized sanitized final evidence in `evidence/final/` with `EVIDENCE_INDEX.md`.
+- Tagged `nexora-v1.0.0-hackathon`, generated `NEXORA_DUMROO_2026_FINAL_SUBMISSION.zip`, and populated `FINAL_SUBMISSION/`.

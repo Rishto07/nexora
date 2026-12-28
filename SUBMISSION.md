@@ -26,7 +26,9 @@ NEXORA is a modular-monolith trust network (React 19 + Vite 8 + Express 4 + `nod
 | **2. Phantom Swarm** | Self-review, missing receipt, same-owner collusion, unrelated real receipt, real duplicate reward, altered reward key, replayed event ID, ineligible reviewer | Authoritative reputation engine blocked **8/8** vectors (`26ms`); **0** unauthorized positive rewards | `SYBIL_ALPHA: 50 → 50`, `SYBIL_BETA: 50 → 50` |
 | **3. False Prophet** | Signed bad artifact with wrong total (`₹8,40,000`), fake 36m warranty, fake NVMe SSD, noncompliant vendor, invented `DOC-FAKE-999`, explicit fabrication flag | Shared verifier rejected & persisted `FAILED`, quarantined artifact, issued **0** receipts & **0** positive rewards (`17ms`) | `ROGUE: 50 → 35` (`-15`) |
 
-**Verification:** `33/33` automated tests pass, `tsc --noEmit` (`strict: true`) `0` errors, Vite build `0` warnings, clean `git archive` + `npm ci` pass, `npm audit --omit=dev` `0` vulnerabilities, offline receipt CLI `FULLY_VERIFIED` (valid) / `INVALID` (all 5 tamper variants).
+**Verification:** `40/40` automated tests pass, `tsc --noEmit` (`strict: true`) `0` errors, Vite build `1,671` modules / `0` warnings, `npm audit --omit=dev` `0` vulnerabilities, offline receipt CLI `FULLY_VERIFIED` (valid) / `INVALID` (`21/21` tamper mutations rejected), desktop (`1440×900`) `8/8` browser E2E PASS, mobile (`390×844`) zero page-level overflow.
+
+**Verified Live Gemini Run (`LIVE_GEMINI_VERIFIED`):** Task `tsk_1a6a0ecd-f` completed on `gemini-3.5-flash-lite` (`3/3` genuine provider calls, `0` retries, `26,467ms`, `isLiveGemini: true`, `ATLAS`, `LOGOS`, `AEGIS`, winner `KiranTech Synthetic Systems`, receipt `rcpt_a9f726f0-6c7`, offline CLI `FULLY_VERIFIED`, `LOGOS 50→55`, `ATLAS 50→55`, `AEGIS 55→60`).
 
 ---
 
@@ -36,7 +38,7 @@ NEXORA is a modular-monolith trust network (React 19 + Vite 8 + Express 4 + `nod
 - **Real-world human KYC:** Owner IDs reflect a synthetic trusted registry; offline collusion between separately registered owners remains a disclosed residual risk.
 - **Live external side effects:** Zero real purchases, emails, or public posts (per hackathon rules).
 - **Universal CPU benchmarking & subjective prose verification:** Processor policy is explicitly bounded to the synthetic fixture set; qualitative bias still requires human review.
-- **Live Gemini note:** **`LIVE_GEMINI_NOT_VERIFIED`** in this automated environment because `GEMINI_API_KEY` was unset. All deterministic collaboration and security paths are verified (`DETERMINISTIC_TEST`, never mislabeled as live Gemini).
+- **Explicit alternative execution mode:** `DETERMINISTIC_DEMO` runs the exact same identity, discovery, ingress, verification, reputation, and receipt pipeline without requiring external API credentials (never labeled as live Gemini).
 
 ---
 

@@ -1,0 +1,14 @@
+{
+  "recordedFrom": "commits 730e3a1 & b01e3f4 verified runs",
+  "consoleErrors": 0,
+  "desktop_1440x900": { "stepsPassed": 8, "stepsTotal": 8, "horizontalOverflow": false, "maxWidthPx": 1432 },
+  "mobile_390x844": {
+    "overviewWidthPx": 382,
+    "collaborationWidthPx": 382,
+    "securityLabWidthPx": 382,
+    "auditControlsWidthPx": 382,
+    "pageShiftedOnHorizontalWheel": false,
+    "wideTablesScrollLocally": true,
+    "emergencyStopAccessible": true
+  }
+}

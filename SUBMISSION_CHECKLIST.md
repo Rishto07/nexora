@@ -1,25 +1,20 @@
 # NEXORA — Final Submission Checklist
 
-Deadline: **28 December 2026, 7:00 PM IST**
+Deadline: **28 December 2026, 7:00 PM IST** | Verdict: **`READY_FOR_SUBMISSION`**
 
-## Automated / Verified Items (Complete)
-- [x] Clean-install reproduction (`git archive` -> `npm ci`, `npm run lint`, `npm test`, `npm run build` all exit `0`)
-- [x] `33/33` automated tests passing across domain, crypto, Phase 01–04 suites
-- [x] `tsc --noEmit` (`strict: true`) — `0` errors
-- [x] Vite production build — `1,671` modules, `0` warnings
-- [x] Attack 1 (Impostor) — `8/8` blocked, `ATLAS: 50 → 50`, `MIMIC: 50 → 25`
-- [x] Attack 2 (Phantom Swarm) — `8/8` blocked, `0` unauthorized positive rewards
-- [x] Attack 3 (False Prophet) — persisted `FAILED`, `receiptId: null`, `ROGUE: 50 → 35`
-- [x] Offline receipt verification CLI (`scripts/verify-receipt.ts`) — valid `FULLY_VERIFIED`, 5 tampered variants `INVALID`
-- [x] `npm audit --omit=dev` — `0` vulnerabilities
-- [x] Source secret scan — `0` exposed keys/tokens/private keys
-- [x] Documentation complete: `README.md`, `SUBMISSION.md`, `ARCHITECTURE.md`, `SECURITY.md`, `AI_LOG.md`, `DEMO_GUIDE.md`, `DEMO_VOICEOVER.md`, `FINALIST_GUIDE.md`, `PHASE_01`–`PHASE_06` reports
-- [x] Clean submission ZIP (`nexora-dumroo-submission.zip`) created without `node_modules`, `data/`, `.env*`, or secrets
+## Verified & Complete
+- [x] **Live Gemini 3-agent collaboration (`LIVE_GEMINI_VERIFIED`):** `tsk_1a6a0ecd-f` on `gemini-3.5-flash-lite` (`3/3` calls, `0` retries, `26,467ms`, `isLiveGemini: true`, receipt `rcpt_a9f726f0-6c7`, `FULLY_VERIFIED`, `LOGOS 50→55`, `ATLAS 50→55`, `AEGIS 55→60`)
+- [x] **Automated suite:** `40/40` tests passing (`0` failures)
+- [x] **Strict TypeScript:** `tsc --noEmit` (`strict: true`) — `0` errors
+- [x] **Production build:** Vite `1,671` modules, `0` warnings
+- [x] **Dependency audit:** `npm audit --omit=dev` — `0` vulnerabilities
+- [x] **All 3 mandatory attacks:** Impostor (`8/8`), Phantom Swarm (`8/8`, isolated sandbox), False Prophet (`FAILED`, `receiptId: null`, `ROGUE 50→35`)
+- [x] **Offline receipt CLI torture matrix:** Valid `FULLY_VERIFIED` (exit `0`), `21/21` tamper mutations rejected (exit `1`)
+- [x] **Browser E2E:** Desktop `1440×900` (`8/8` PASS), Mobile `390×844` (zero page-level overflow, tables scroll locally), `0` console errors
+- [x] **Official 1-page PDF:** `SUBMISSION_ONE_PAGE.pdf` verified exact `1` page
+- [x] **Clean release archive:** `NEXORA_DUMROO_2026_FINAL_SUBMISSION.zip` (zero secrets, `node_modules`, `data/`, or `.env*`)
+- [x] **Portal upload bundle:** `FINAL_SUBMISSION/` folder populated
 
 ## Remaining Human Actions Before 19:00 IST
-- [ ] Add your valid `GEMINI_API_KEY` to `nexora-—-agent-trust-network/.env.local` (do NOT commit it)
-- [ ] Run one live 3-agent collaboration in the browser to capture live Gemini evidence (`LIVE_GEMINI_NOT_VERIFIED` until run)
-- [ ] Perform quick interactive visual check on desktop (`1440×900`) and mobile (`390×844`) viewports
-- [ ] Export `SUBMISSION.md` to a 1-page PDF (`SUBMISSION_ONE_PAGE.pdf`) via browser Print-to-PDF or Markdown-to-PDF viewer
-- [ ] Record the ~3-minute demo video following `DEMO_GUIDE.md` and `DEMO_VOICEOVER.md`
-- [ ] Upload code ZIP, 1-page PDF, and demo video to the Dumroo Hackathon portal before 19:00 IST
+- [ ] Record the ~3-minute demo video following `FINAL_DEMO_SCRIPT.md` (`DEMO_VIDEO_PENDING`)
+- [ ] Upload `NEXORA_DUMROO_2026_FINAL_SUBMISSION.zip`, `SUBMISSION_ONE_PAGE.pdf`, and the demo video to the Dumroo Hackathon portal (`NOT_SUBMITTED`)

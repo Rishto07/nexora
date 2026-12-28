@@ -21,7 +21,7 @@
 17. **What makes Proof of Collaboration different from a normal JSON file?** Our offline CLI (`scripts/verify-receipt.ts`) recomputes contribution digests, reputation-event digests, `taskInputHash`, `evidenceHashes`, `finalResultHash`, and checks `taskId` binding against a separately pinned public key — catching all 17 tested tamper mutations.
 18. **Why a modular monolith instead of microservices?** Faster, safer atomic SQLite transactions, easier to audit and reproduce with `npm ci` in a 24-hour hackathon.
 19. **What stops spoofed `X-Forwarded-For` rate-limit bypasses?** `trust proxy` is disabled by default (opt-in via `NEXORA_TRUST_PROXY=true`); rate limiting keys on `req.socket.remoteAddress` with a bounded 500-entry map.
-20. **What are your honest limitations?** Server holds private keys centrally (single trust boundary), synthetic owner registry (not real KYC), and `LIVE_GEMINI_NOT_VERIFIED` until a valid `GEMINI_API_KEY` is supplied in `.env.local`.
+20. **What are your honest limitations?** Server holds private keys centrally (single trust boundary, not decentralized PKI), synthetic owner registry (not real KYC), and qualitative prose bias still relies on human audit. Live Gemini is verified (`gemini-3.5-flash-lite`, `tsk_1a6a0ecd-f`, `3/3` calls, `26.5s`).
 
 ## 5 Safe Live-Coding Modifications
 

@@ -1,0 +1,15 @@
+{
+  "recordedFrom": "commit b01e3f4 / 04af941 offline CLI torture matrices",
+  "validBundle": { "exitCode": 0, "verificationLevel": "FULLY_VERIFIED" },
+  "tamperMutationsRejected": 21,
+  "tamperMutationsTotal": 21,
+  "cases": [
+    "contrib_summary", "contrib_structuredData", "contrib_signature",
+    "contrib_signedByPublicKey", "contrib_contentHash", "agent_identity",
+    "task_id", "missing_task_input_task_id", "rep_delta_999",
+    "dup_reputation_event_same_length", "rep_task_id", "supplier_price",
+    "evidence_digest", "final_recommendation", "missing_contrib",
+    "extra_contrib", "duplicate_contrib", "missing_rep_event",
+    "extra_rep_event", "wrong_trust_anchor", "legacy_without_rep_digests_downgraded"
+  ]
+}

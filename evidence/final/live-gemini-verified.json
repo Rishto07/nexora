@@ -1,0 +1,26 @@
+{
+  "status": "LIVE_GEMINI_VERIFIED",
+  "recordedFrom": "commit 5746816 live isolated production run",
+  "health": { "ok": true, "geminiConfigured": true, "model": "gemini-3.5-flash-lite" },
+  "taskId": "tsk_1a6a0ecd-f",
+  "finalState": "COMPLETED",
+  "isLiveGemini": true,
+  "executionMode": "LIVE_GEMINI",
+  "actualModelUsed": "gemini-3.5-flash-lite",
+  "attemptCount": 3,
+  "successfulCalls": 3,
+  "retries": 0,
+  "pipelineDurationMs": 26467,
+  "httpTotalDurationMs": 27059,
+  "participants": [
+    { "agent": "ATLAS", "stage": "extraction", "before": 50, "after": 55, "delta": 5 },
+    { "agent": "LOGOS", "stage": "analysis", "before": 50, "after": 55, "delta": 5 },
+    { "agent": "AEGIS", "stage": "verification", "before": 55, "after": 60, "delta": 5 }
+  ],
+  "recommendedSupplierId": "sup_kirantech",
+  "recommendedSupplierName": "KiranTech Synthetic Systems",
+  "verificationAccepted": true,
+  "verificationFailures": [],
+  "receiptId": "rcpt_a9f726f0-6c7",
+  "offlineCliVerification": { "overallValid": true, "verificationLevel": "FULLY_VERIFIED" }
+}
