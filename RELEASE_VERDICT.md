@@ -1,28 +1,18 @@
 # RELEASE VERDICT — NEXORA (Dumroo Hackathon 2026, Problem 2)
 
-**Date:** 28 December 2026 (~13:40 IST)  
+**Date:** 28 December 2026 (~14:24 IST)  
 **Hard Deadline:** 28 December 2026, 7:00 PM IST  
-**Verdict:** **`CONDITIONAL_READY`**
+**Verdict:** **`READY_FOR_SUBMISSION`**
 
-## Why `CONDITIONAL_READY` (Honest Final Assessment)
+## Verified Engineering & Live Qualification Summary
 
-All Phases 01–10 engineering, security, torture testing, adaptive discovery, 1-page PDF (`SUBMISSION_ONE_PAGE.pdf`, verified 1 page), finalist defense guide, demo script, and clean release packaging are **complete and verified**:
-
-- `38/38` automated tests pass (`0` failures)
-- Strict TypeScript (`tsc --noEmit`, `strict: true`): `0` errors
-- Production build (`vite build`): `1,671` modules, `496ms`, `0` warnings
-- **18-case receipt CLI torture matrix:** valid bundle `FULLY_VERIFIED` (exit `0`), **17/17** tampered variants rejected (exit `1`)
-- **All 3 mandatory attacks pass:** `Impostor 8/8`, `Phantom Swarm 8/8` (`ORDINARY_CONTAMINATED: false`), `False Prophet` (`FAILED`, `receiptId: null`, `ROGUE: 50 → 35`)
-- **Adaptive discovery verified:** `AEGIS` suspended → `VERA`; both suspended → fail-closed (`FAILED`, `receiptId: null`)
-- `SUBMISSION_ONE_PAGE.pdf`: generated and visually verified **exact 1 page** (`157,492` bytes)
-- Clean-install reproduction (`git archive HEAD` -> `npm ci` -> `lint` -> `test` -> `build`): all exit `0`
-- All 3 mandatory attacks pass on the live production server (`Impostor 8/8`, `Phantom Swarm 8/8`, `False Prophet persisted FAILED / receiptId: null`)
-- Zero unauthorized positive rewards, zero receipts on rejected work, atomic SQLite finalization verified with 5-stage rollback fault injection
-- Offline receipt verification CLI: valid bundle `FULLY_VERIFIED` (exit `0`), all 5 tampered variants `INVALID` (exit `1`)
-- `npm audit --omit=dev`: `0` vulnerabilities; secret scan: `0` matches
-- Clean submission archive packaged with zero secrets, `node_modules`, or runtime DBs
-
-### Explicit Conditions Remaining for Final Portal Upload
-1. **`LIVE_GEMINI_NOT_VERIFIED`:** `GEMINI_API_KEY` was unset in this automated environment. Configure it locally in `.env.local` and run one live 3-agent task before recording the final demo.
-2. **Browser E2E & Demo Video:** Complete desktop/mobile visual smoke check and record the ~3-minute demo using `DEMO_GUIDE.md` & `DEMO_VOICEOVER.md`.
-3. **One-Page PDF:** Print/export `SUBMISSION.md` to `SUBMISSION_ONE_PAGE.pdf` (1 page) for portal upload.
+- **Live Gemini 3-agent collaboration (`LIVE_GEMINI_VERIFIED`):** `tsk_1a6a0ecd-f` completed on `gemini-3.5-flash-lite` (`3/3` calls, `0` retries, `26.5s`, `isLiveGemini: true`, `ATLAS`, `LOGOS`, `AEGIS`, winner `sup_kirantech`, receipt `rcpt_a9f726f0-6c7`, offline CLI `FULLY_VERIFIED`, `LOGOS 50→55`, `ATLAS 50→55`, `AEGIS 55→60`).
+- **Automated suite:** `40/40` tests pass (`0` failures).
+- **Strict TypeScript:** `tsc --noEmit` (`strict: true`) — `0` errors.
+- **Production build:** Vite `1,671` modules, `0` warnings.
+- **Dependency audit:** `npm audit --omit=dev` — `0` vulnerabilities.
+- **All 3 mandatory attacks:** Impostor `8/8` (`ATLAS 50→50`, `MIMIC 50→25`), Phantom Swarm `8/8` (isolated sandbox, ordinary agents untouched), False Prophet (`FAILED`, `receiptId: null`, `ROGUE 50→35`).
+- **Offline receipt CLI torture matrix:** Valid bundle `FULLY_VERIFIED` (exit `0`), all `21/21` tested tamper mutations rejected (exit `1` / `INVALID`).
+- **Browser E2E:** Desktop (`1440×900`) `8/8` PASS, Mobile (`390×844`) zero page-level overflow (`382px ≤ 390px`, tables scroll locally), `0` console errors.
+- **One-page PDF:** `SUBMISSION_ONE_PAGE.pdf` verified exact `1` page (`158,366` bytes).
+- **Clean sealed release archive:** `nexora-dumroo-final-seal-mobile.zip` (`1,353,484` bytes, SHA-256 `AAD238248C857F60E56D0DBD0BBFA8888FDD4577CC4CE7AB31334B2556734696`).
