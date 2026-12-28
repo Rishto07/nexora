@@ -797,12 +797,24 @@ export function verifyProofReceipt(params: {
     }
   }
   if (contribStatus === 'PASS' && suppliedContributions) {
+    const receiptContribById = new Map(receipt.payload.contributions.map((c) => [c.id, c]));
+    const seenSuppliedContribIds = new Set<string>();
     if (suppliedContributions.length !== receipt.payload.contributions.length) {
       contribStatus = 'FAIL';
       contribDetail = `Contribution set size mismatch (receipt=${receipt.payload.contributions.length}, bundle=${suppliedContributions.length})`;
     } else {
-      const receiptContribById = new Map(receipt.payload.contributions.map((c) => [c.id, c]));
       for (const art of suppliedContributions) {
+        if (!art || typeof art !== 'object' || typeof art.id !== 'string') {
+          contribStatus = 'FAIL';
+          contribDetail = 'Malformed contribution artifact in bundle';
+          break;
+        }
+        if (seenSuppliedContribIds.has(art.id)) {
+          contribStatus = 'FAIL';
+          contribDetail = `Duplicate contribution "${art.id}" in exported bundle`;
+          break;
+        }
+        seenSuppliedContribIds.add(art.id);
         const expected = receiptContribById.get(art.id);
         if (!expected) {
           contribStatus = 'FAIL';
@@ -819,12 +831,32 @@ export function verifyProofReceipt(params: {
           contribDetail = `Contribution "${art.id}" agentId mismatch`;
           break;
         }
+        const expectedPubKey = agentKeyMap.get(expected.agentId);
+        if (!expectedPubKey || art.signedByPublicKey !== expectedPubKey) {
+          contribStatus = 'FAIL';
+          contribDetail = `Contribution "${art.id}" signedByPublicKey does not match signed participant public key`;
+          break;
+        }
+        if (art.signature !== expected.signature) {
+          contribStatus = 'FAIL';
+          contribDetail = `Contribution "${art.id}" signature does not match signed receipt entry`;
+          break;
+        }
+        if (!verifyBytes(expectedPubKey, expected.contentHash, art.signature)) {
+          contribStatus = 'FAIL';
+          contribDetail = `Contribution "${art.id}" exported Ed25519 signature verification failed`;
+          break;
+        }
         const recomputed = computeContributionArtifactDigest(art);
         if (recomputed !== art.contentHash || recomputed !== expected.contentHash) {
           contribStatus = 'FAIL';
           contribDetail = `Contribution "${art.id}" recomputed content digest does not match signed receipt hash (content tampered!)`;
           break;
         }
+      }
+      if (contribStatus === 'PASS' && seenSuppliedContribIds.size !== receiptContribById.size) {
+        contribStatus = 'FAIL';
+        contribDetail = 'Missing contribution artifact(s) in exported bundle';
       }
     }
   }
@@ -836,10 +868,14 @@ export function verifyProofReceipt(params: {
     detail: contribDetail,
   });
 
-  // 5. Task input binding (also binds bundle taskInput.taskId === receipt.payload.taskId)
+  // 5. Task input binding (when suppliedTaskId is provided, it MUST be a non-empty string matching receipt.payload.taskId)
+  const taskIdProvidedAndMissing =
+    suppliedTaskId !== undefined &&
+    (typeof suppliedTaskId !== 'string' || !suppliedTaskId.trim());
   const taskIdMatches =
-    suppliedTaskId === undefined || suppliedTaskId === receipt.payload.taskId;
-  const taskBindingStatus: 'PASS' | 'FAIL' | 'NOT_CHECKED' = !taskIdMatches
+    suppliedTaskId === undefined ||
+    (typeof suppliedTaskId === 'string' && suppliedTaskId === receipt.payload.taskId);
+  const taskBindingStatus: 'PASS' | 'FAIL' | 'NOT_CHECKED' = taskIdProvidedAndMissing || !taskIdMatches
     ? 'FAIL'
     : !knownTaskInputHash
       ? 'NOT_CHECKED'
@@ -851,13 +887,15 @@ export function verifyProofReceipt(params: {
     label: 'Task Input Hash & ID Binding',
     passed: taskBindingStatus !== 'FAIL',
     status: taskBindingStatus,
-    detail: !taskIdMatches
-      ? `Exported taskId "${suppliedTaskId}" does NOT match signed receipt taskId "${receipt.payload.taskId}"`
-      : taskBindingStatus === 'PASS'
-        ? 'Receipt taskId and taskInputHash match original recorded procurement task'
-        : taskBindingStatus === 'FAIL'
-          ? 'Receipt taskInputHash does NOT match the original recorded procurement input'
-          : 'No server/bundle baseline supplied — task input binding NOT_CHECKED',
+    detail: taskIdProvidedAndMissing
+      ? 'Exported bundle is missing mandatory taskInput.taskId'
+      : !taskIdMatches
+        ? `Exported taskId "${String(suppliedTaskId)}" does NOT match signed receipt taskId "${receipt.payload.taskId}"`
+        : taskBindingStatus === 'PASS'
+          ? 'Receipt taskId and taskInputHash match original recorded procurement task'
+          : taskBindingStatus === 'FAIL'
+            ? 'Receipt taskInputHash does NOT match the original recorded procurement input'
+            : 'No server/bundle baseline supplied — task input binding NOT_CHECKED',
   });
 
   // 6. Full evidence reference set equality & digest recomputation
@@ -930,9 +968,21 @@ export function verifyProofReceipt(params: {
     } else {
       const expectedDigestMap = new Map((signedRepDigests ?? []).map((d) => [d.id, d.sha256]));
       const refSet = new Set(receipt.payload.reputationEventRefs);
+      const seenRepIds = new Set<string>();
       repStatus = 'PASS';
-      repDetail = `All ${suppliedReputationEvents.length} reputation event(s) match signed digests, taskId, and participants`;
+      repDetail = `All ${suppliedReputationEvents.length} unique reputation event(s) match signed digests, taskId, and participants`;
       for (const evt of suppliedReputationEvents) {
+        if (!evt || typeof evt !== 'object' || typeof evt.id !== 'string') {
+          repStatus = 'FAIL';
+          repDetail = 'Malformed reputation event in exported bundle';
+          break;
+        }
+        if (seenRepIds.has(evt.id)) {
+          repStatus = 'FAIL';
+          repDetail = `Duplicate reputation event "${evt.id}" in exported bundle`;
+          break;
+        }
+        seenRepIds.add(evt.id);
         if (!refSet.has(evt.id)) {
           repStatus = 'FAIL';
           repDetail = `Exported reputation event "${evt.id}" is not referenced in signed receipt`;
@@ -955,6 +1005,10 @@ export function verifyProofReceipt(params: {
           repDetail = `Reputation event "${evt.id}" canonical digest mismatch (event fields such as delta/score were tampered!)`;
           break;
         }
+      }
+      if (repStatus === 'PASS' && seenRepIds.size !== refSet.size) {
+        repStatus = 'FAIL';
+        repDetail = `Reputation event set mismatch (expected ${refSet.size} unique events, received ${seenRepIds.size})`;
       }
     }
   } else if (knownReputationEventIds) {

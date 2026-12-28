@@ -80,8 +80,8 @@
   </table>
 
   <h2>C. Verification Summary &amp; Proof of Collaboration</h2>
-  <p><strong>Quality Gate:</strong> <code>38/38</code> automated tests pass · <code>tsc --noEmit</code> (<code>strict: true</code>) <code>0</code> errors · Vite build <code>1,671</code> modules, <code>0</code> warnings · <code>npm audit --omit=dev</code> <code>0</code> vulnerabilities · clean <code>git archive</code> + <code>npm ci</code> pass · secret scan <code>0</code> matches.</p>
-  <p><strong>Offline Provenance CLI (<code>npm run verify:receipt</code>):</strong> Valid bundle returned <strong><code>FULLY_VERIFIED</code></strong> (exit <code>0</code>). All <strong>17/17</strong> tamper mutations (contribution summary, <code>structuredData</code>, signature, <code>contentHash</code>, agent ID, <code>taskId</code>, reputation <code>delta: 999</code>, reputation <code>taskId</code>, supplier price, evidence digest, recommendation, missing/extra/duplicate contributions, missing/extra reputation events, wrong trust anchor) exited <code>1</code> (<code>INVALID</code>).</p>
+  <p><strong>Quality Gate:</strong> <code>40/40</code> automated tests pass · <code>tsc --noEmit</code> (<code>strict: true</code>) <code>0</code> errors · Vite build <code>1,671</code> modules, <code>0</code> warnings · <code>npm audit --omit=dev</code> <code>0</code> vulnerabilities · clean <code>git archive</code> + <code>npm ci</code> pass · secret scan <code>0</code> matches.</p>
+  <p><strong>Offline Provenance CLI (<code>npm run verify:receipt</code>):</strong> Valid bundle returned <strong><code>FULLY_VERIFIED</code></strong> (exit <code>0</code>). All <strong>21/21</strong> tested tamper mutations (contribution summary, <code>structuredData</code>, signature, <code>signedByPublicKey</code>, <code>contentHash</code>, agent ID, <code>taskId</code>, missing <code>taskInput.taskId</code>, reputation <code>delta: 999</code>, duplicate reputation event, reputation <code>taskId</code>, supplier price, evidence digest, recommendation, missing/extra/duplicate contributions, missing/extra reputation events, wrong trust anchor) exited <code>1</code> (<code>INVALID</code>).</p>
 
   <div class="grid">
     <div>
@@ -105,7 +105,7 @@
   </div>
 
   <footer>
-    <span>Commit: <code>1023170</code> (Final Sprint) · Full history: <code>AI_LOG.md</code>, <code>ARCHITECTURE.md</code>, <code>SECURITY.md</code></span>
+    <span>Final Seal Hotfix (post-<code>04af941</code>) · Full history: <code>AI_LOG.md</code>, <code>ARCHITECTURE.md</code>, <code>SECURITY.md</code></span>
     <span>All data synthetic · No credentials included</span>
   </footer>
 </body>

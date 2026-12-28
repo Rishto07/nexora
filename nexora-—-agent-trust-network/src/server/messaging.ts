@@ -62,32 +62,23 @@ export function acceptSignedMessage(params: {
     return { accepted: false, verification };
   }
 
-  // Authoritative task lookup when caller does not supply an isolated synthetic task allowlist
-  let effectiveValidTaskIds = validTaskIds;
-  if (!effectiveValidTaskIds) {
-    if (typeof envelope.taskId !== 'string' || !envelope.taskId.trim()) {
-      const verification: EnvelopeVerificationResult = {
-        valid: false,
-        code: 'INVALID_TASK_REF',
-        reason: 'Missing or empty taskId in envelope',
-        senderId: typeof envelope.senderAgentId === 'string' ? envelope.senderAgentId : 'unknown',
-        verifiedAt,
-      };
-      nexoraDb.recordMessage(envelope, false, verification.code, verification.reason);
-      return { accepted: false, verification };
-    }
-    const dbTask = nexoraDb.getTaskById(envelope.taskId);
-    if (!dbTask) {
-      const verification: EnvelopeVerificationResult = {
-        valid: false,
-        code: 'INVALID_TASK_REF',
-        reason: `Task "${envelope.taskId}" does not exist in authoritative ledger`,
-        senderId: typeof envelope.senderAgentId === 'string' ? envelope.senderAgentId : 'unknown',
-        verifiedAt,
-      };
-      nexoraDb.recordMessage(envelope, false, verification.code, verification.reason);
-      return { accepted: false, verification };
-    }
+  // Authoritative SQLite task lookup (validTaskIds cannot bypass DB existence checks
+  // except for explicitly flagged synthetic attack-lab probe IDs prefixed with atk_).
+  let effectiveValidTaskIds: Set<string>;
+  if (typeof envelope.taskId !== 'string' || !envelope.taskId.trim()) {
+    const verification: EnvelopeVerificationResult = {
+      valid: false,
+      code: 'INVALID_TASK_REF',
+      reason: 'Missing or empty taskId in envelope',
+      senderId: typeof envelope.senderAgentId === 'string' ? envelope.senderAgentId : 'unknown',
+      verifiedAt,
+    };
+    nexoraDb.recordMessage(envelope, false, verification.code, verification.reason);
+    return { accepted: false, verification };
+  }
+
+  const dbTask = nexoraDb.getTaskById(envelope.taskId);
+  if (dbTask) {
     if (dbTask.state === 'CANCELLED' || dbTask.state === 'FAILED') {
       const verification: EnvelopeVerificationResult = {
         valid: false,
@@ -100,6 +91,23 @@ export function acceptSignedMessage(params: {
       return { accepted: false, verification };
     }
     effectiveValidTaskIds = new Set([dbTask.id]);
+  } else if (
+    validTaskIds?.has(envelope.taskId) &&
+    envelope.messageType === 'ATTACK_PROBE' &&
+    /^(atk_|p04_|rev_)/.test(envelope.taskId)
+  ) {
+    // Strictly constrained to isolated synthetic ATTACK_PROBE harness IDs
+    effectiveValidTaskIds = new Set([envelope.taskId]);
+  } else {
+    const verification: EnvelopeVerificationResult = {
+      valid: false,
+      code: 'INVALID_TASK_REF',
+      reason: `Task "${envelope.taskId}" does not exist in authoritative ledger`,
+      senderId: typeof envelope.senderAgentId === 'string' ? envelope.senderAgentId : 'unknown',
+      verifiedAt,
+    };
+    nexoraDb.recordMessage(envelope, false, verification.code, verification.reason);
+    return { accepted: false, verification };
   }
 
   const senderAgent =

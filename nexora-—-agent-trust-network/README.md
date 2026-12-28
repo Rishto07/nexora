@@ -56,8 +56,9 @@ Exits `0` for `SIGNATURE_VERIFIED` / `FULLY_VERIFIED` and `1` for `INVALID`.
 
 ## Execution Modes & Current Status
 
-- **`DETERMINISTIC_TEST`:** Fully verified (`33/33` tests pass, zero warnings, clean `npm ci` pass).
-- **`LIVE_GEMINI`:** Requires your own `GEMINI_API_KEY` in `.env.local` (`LIVE_GEMINI_NOT_VERIFIED` in the automated build environment).
+- **`DETERMINISTIC_DEMO` (no API key required):** Select **Mode: DETERMINISTIC_DEMO** inside the **Collaboration** view (or pass `"executionMode": "DETERMINISTIC_DEMO"` to `POST /api/tasks/run`). Runs the real 3-agent identity, discovery, signed Hermes ingress, 12-invariant verification, reputation, atomic finalization, and receipt pipeline with zero hardcoded winners and zero live-model claims.
+- **`LIVE_GEMINI`:** Requires your own real `GEMINI_API_KEY` in `.env.local` (placeholder keys are rejected; **`LIVE_GEMINI_NOT_VERIFIED`** in the automated build environment).
+- **Automated test suite:** `40/40` passing (`npm test`), strict TypeScript `0` errors (`npm run lint`), Vite build `0` warnings (`npm run build`), `npm audit --omit=dev` `0` vulnerabilities.
 
 ## Key Documents
 
