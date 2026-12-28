@@ -145,7 +145,7 @@ export function CollaborationView({
     : -1;
 
   return (
-    <div className="space-y-8">
+    <div className="space-y-8 min-w-0 w-full">
       <section className="flex flex-col lg:flex-row lg:items-end lg:justify-between gap-4 pb-5 border-b border-nx-border">
         <div>
           <h1 className="text-2xl font-bold tracking-tight text-nx-text">

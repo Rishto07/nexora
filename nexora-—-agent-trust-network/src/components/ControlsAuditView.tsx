@@ -101,7 +101,7 @@ export function ControlsAuditView({
   };
 
   return (
-    <div className="space-y-8">
+    <div className="space-y-8 min-w-0 w-full">
       <section className="flex flex-col md:flex-row md:items-end md:justify-between gap-4 pb-5 border-b border-nx-border">
         <div>
           <h1 className="text-2xl font-bold tracking-tight text-nx-text">

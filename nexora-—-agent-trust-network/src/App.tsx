@@ -266,8 +266,8 @@ export default function App() {
       )}
 
       {/* Main content shell */}
-      <div className="flex-1 min-w-0 flex flex-col">
-        <header className="sticky top-0 z-30 h-14 px-4 sm:px-6 bg-nx-bg/95 backdrop-blur border-b border-nx-border flex items-center justify-between gap-4">
+      <div className="flex-1 min-w-0 w-full flex flex-col overflow-x-clip">
+        <header className="sticky top-0 z-30 h-14 px-4 sm:px-6 bg-nx-bg/95 backdrop-blur border-b border-nx-border flex items-center justify-between gap-4 min-w-0">
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
@@ -311,7 +311,7 @@ export default function App() {
           </div>
         </header>
 
-        <main className="flex-1 w-full max-w-[1320px] mx-auto px-4 sm:px-6 lg:px-8 py-6 sm:py-8">
+        <main className="flex-1 min-w-0 w-full max-w-[1320px] mx-auto px-4 sm:px-6 lg:px-8 py-6 sm:py-8">
           {loading ? (
             <div className="space-y-6 animate-pulse">
               <div className="h-24 rounded-lg bg-nx-surface border border-nx-border-subtle" />
