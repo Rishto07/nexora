@@ -1,16 +1,20 @@
 # RELEASE VERDICT — NEXORA (Dumroo Hackathon 2026, Problem 2)
 
-**Date:** 28 December 2026 (~13:34 IST)  
+**Date:** 28 December 2026 (~13:40 IST)  
 **Hard Deadline:** 28 December 2026, 7:00 PM IST  
-**Verdict:** **`SENTINEL_NEXUS_CONDITIONAL`** (`CONDITIONAL_READY`)
+**Verdict:** **`CONDITIONAL_READY`**
 
-## Why `SENTINEL_NEXUS_CONDITIONAL` (Honest Assessment)
+## Why `CONDITIONAL_READY` (Honest Final Assessment)
 
-All Phase 07 SENTINEL ABSOLUTE security fixes and NEXUS INTELLIGENCE `DETERMINISTIC_DEMO` workflow checks are **complete and verified**:
+All Phases 01–10 engineering, security, torture testing, adaptive discovery, 1-page PDF (`SUBMISSION_ONE_PAGE.pdf`, verified 1 page), finalist defense guide, demo script, and clean release packaging are **complete and verified**:
 
-- `38/38` automated tests pass (`0` failures, including all Phase 07 receipt tamper, lab isolation, ingress, emergency-stop, XFF rate-limit, and `DETERMINISTIC_DEMO` regressions)
+- `38/38` automated tests pass (`0` failures)
 - Strict TypeScript (`tsc --noEmit`, `strict: true`): `0` errors
 - Production build (`vite build`): `1,671` modules, `496ms`, `0` warnings
+- **18-case receipt CLI torture matrix:** valid bundle `FULLY_VERIFIED` (exit `0`), **17/17** tampered variants rejected (exit `1`)
+- **All 3 mandatory attacks pass:** `Impostor 8/8`, `Phantom Swarm 8/8` (`ORDINARY_CONTAMINATED: false`), `False Prophet` (`FAILED`, `receiptId: null`, `ROGUE: 50 → 35`)
+- **Adaptive discovery verified:** `AEGIS` suspended → `VERA`; both suspended → fail-closed (`FAILED`, `receiptId: null`)
+- `SUBMISSION_ONE_PAGE.pdf`: generated and visually verified **exact 1 page** (`157,492` bytes)
 - Clean-install reproduction (`git archive HEAD` -> `npm ci` -> `lint` -> `test` -> `build`): all exit `0`
 - All 3 mandatory attacks pass on the live production server (`Impostor 8/8`, `Phantom Swarm 8/8`, `False Prophet persisted FAILED / receiptId: null`)
 - Zero unauthorized positive rewards, zero receipts on rejected work, atomic SQLite finalization verified with 5-stage rollback fault injection

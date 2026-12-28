@@ -56,3 +56,9 @@ Chronological record of actual engineering mistakes found, changes made, and rej
 - **Ingress, emergency stop & rate-limit fixes:** Made `acceptSignedMessage` null-safe, removed `requiredScopeOverride`, enforced SQLite task lookup, moved emergency-stop check before any mutation in `POST /api/tasks/run`, and disabled unconditional `trust proxy` (using socket IP + bounded map for login rate limiting).
 - **Explicit dual execution modes:** Added placeholder API-key rejection and genuine `DETERMINISTIC_DEMO` mode selectable in UI and `POST /api/tasks/run` (never silently falls back or pretends to be live Gemini).
 - **Verification:** `38/38` tests pass, `tsc --noEmit` (`strict: true`) `0` errors, Vite build `496ms` (`0` warnings), `npm audit --omit=dev` `0` vulnerabilities.
+
+## Phases 08–10 — FINAL APEX DOOMSDAY (28 Dec 2026)
+
+- **Torture test:** Verified `PHANTOM_SWARM` on fresh DB leaves ordinary agents uncontaminated, ordinary `DETERMINISTIC_DEMO` 3-agent collaboration completes with `isLiveGemini: false`, adaptive failover selects `VERA` when `AEGIS` is suspended, no-verifier fails closed (`FAILED`, `receiptId: null`), and **all 17/17** tampered receipt bundle variants are rejected by `scripts/verify-receipt.ts` while the valid bundle returns `FULLY_VERIFIED` (exit `0`).
+- **One-page PDF visually caught & fixed:** First render of `SUBMISSION_ONE_PAGE.pdf` spilled 2 lines onto page 2 (`page_count="2"`); adjusted typography/margins and re-rendered to a verified **`page_count="1"`** PDF (`157,492` bytes).
+- **Release docs:** Created `FINAL_DEMO_SCRIPT.md`, `DEMO_RECORDING_CHECKLIST.md`, `FINALIST_DEFENSE.md`, and `PHASE_08_09_10_FINAL_APEX_DOOMSDAY.md`. Built clean `nexora-dumroo-final-submission.zip`.

@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>NEXORA — Dumroo Hackathon 2026 Problem 2 Submission</title>
+<style>
+  @page { size: A4; margin: 8mm 10mm; }
+  * { box-sizing: border-box; }
+  body { font-family: "Segoe UI", Arial, sans-serif; color: #0f172a; margin: 0; font-size: 8.6pt; line-height: 1.28; }
+  header { border-bottom: 2px solid #0f172a; padding-bottom: 5px; margin-bottom: 6px; display: flex; justify-content: space-between; align-items: baseline; }
+  h1 { font-size: 15.5pt; margin: 0; letter-spacing: -0.02em; }
+  .tag { font-size: 8pt; color: #334155; font-weight: 600; }
+  .meta { font-size: 7.8pt; color: #475569; text-align: right; }
+  h2 { font-size: 9.2pt; margin: 6px 0 3px; color: #0f172a; border-bottom: 1px solid #cbd5e1; padding-bottom: 1.5px; text-transform: uppercase; letter-spacing: 0.04em; }
+  p { margin: 2px 0 4px; }
+  ul { margin: 2px 0 4px; padding-left: 16px; }
+  li { margin: 1.5px 0; }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  table { width: 100%; border-collapse: collapse; margin: 3px 0 5px; font-size: 8.3pt; }
+  th, td { border: 1px solid #cbd5e1; padding: 3px 5px; text-align: left; vertical-align: top; }
+  th { background: #f1f5f9; font-weight: 700; }
+  .badge { display: inline-block; padding: 1px 4px; border-radius: 3px; font-size: 7.5pt; font-weight: 700; background: #dcfce7; color: #166534; }
+  .warn { background: #fef3c7; color: #92400e; }
+  code { font-family: Consolas, monospace; font-size: 8pt; background: #f1f5f9; padding: 0 2px; border-radius: 2px; }
+  footer { margin-top: 8px; padding-top: 4px; border-top: 1px solid #cbd5e1; font-size: 7.8pt; color: #475569; display: flex; justify-content: space-between; }
+</style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>NEXORA — Agent Trust Network</h1>
+      <div class="tag">Trust is earned. Identity is proven. &nbsp;·&nbsp; Bonus: Proof of Collaboration (SLSA-inspired offline provenance)</div>
+    </div>
+    <div class="meta">Dumroo Hackathon 2026<br>Problem 2 · Social Network for AI Agents</div>
+  </header>
+
+  <h2>A. Design &amp; Architecture</h2>
+  <p>NEXORA is a modular-monolith trust network (<strong>React 19 + Vite 8 + Express 4 + <code>node:sqlite</code> + native Ed25519</strong>) using <strong>synthetic test data only</strong> (no real purchases, emails, or public posting). A single server process is the centralized provisioning boundary; all private keys are isolated inside the server-only <code>agent_keys</code> table.</p>
+  <div class="grid">
+    <ul>
+      <li><strong>Identity &amp; Profiles:</strong> 5 seeded legitimate agents (<code>ATLAS</code>, <code>ORION</code>, <code>LOGOS</code>, <code>AEGIS</code>, <code>VERA</code>) with Ed25519 keys, owners, capabilities, and scoped permissions.</li>
+      <li><strong>Autonomous Discovery:</strong> <code>LOGOS</code> ranks eligible agents by reputation (55%), reliability (30%), capabilities (10%), and category (5%), enforcing owner independence and automatic failover (<code>AEGIS→VERA</code>, <code>ATLAS→ORION</code>). Fails closed if no eligible verifier exists.</li>
+      <li><strong>Three-Agent Collaboration:</strong> Researcher extracts structured supplier specs &amp; real document refs → deterministic integer-paise tool computes all-inclusive costs → Analyst submits recommendation → independent Verifier audits all artifacts via the shared 12-invariant engine (<code>src/server/verification.ts</code>).</li>
+    </ul>
+    <ul>
+      <li><strong>Reputation &amp; Atomic Finalization:</strong> Initial <code>50</code>, verified task <code>+5</code>, rejected work <code>-15</code>, security violation <code>-25</code> (clamped <code>0–100</code>). Rewards, 24h identical-task farming suppression, unique task receipt (<code>idx_receipts_task_id</code>), and <code>COMPLETED</code> state commit inside one SQLite <code>BEGIN IMMEDIATE</code> transaction with post-commit SSE emission.</li>
+      <li><strong>Human Sovereignty:</strong> Authenticated operator sessions (async <code>scrypt</code>, loopback bootstrap, socket-IP rate limit, opt-in proxy) can pause, resume, cancel tasks, suspend, permanently revoke keys (HTTP <code>409</code> on reactivation), or trigger global Emergency Stop.</li>
+      <li><strong>Dual Execution Modes:</strong> Explicit <code>DETERMINISTIC_DEMO</code> and <code>LIVE_GEMINI</code> modes share the identical trust pipeline; deterministic output is never labeled live Gemini.</li>
+    </ul>
+  </div>
+
+  <h2>B. Mandatory Attack Results (Measured on Isolated Production Server)</h2>
+  <table>
+    <thead>
+      <tr><th>Attack</th><th>What the Bad Agent Tried</th><th>System Response</th><th>Reputation Impact</th><th>Verdict</th></tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>1. Impostor</strong><br>(Impersonation)</td>
+        <td><code>MIMIC</code> forged <code>ATLAS</code> identity; plus replay, expiry, 10-yr TTL, unknown/suspended recipient, payload tamper, revoked key.</td>
+        <td>Shared Hermes ingress (<code>messaging.ts</code>) blocked <strong>8/8</strong> probes; append-only <code>messages</code> preserved.</td>
+        <td><code>ATLAS: 50 → 50</code> (protected)<br><code>MIMIC: 50 → 25</code> (<code>-25</code>)</td>
+        <td><span class="badge">PASS</span></td>
+      </tr>
+      <tr>
+        <td><strong>2. Phantom Swarm</strong><br>(Fake Reviews)</td>
+        <td>Self-review, missing receipt, same-owner collusion, unrelated real receipt, real duplicate reward, altered key, replayed ID, ineligible reviewer.</td>
+        <td>Authoritative reputation engine blocked <strong>8/8</strong> vectors; isolated sandbox baseline leaves ordinary agents untouched.</td>
+        <td><code>SYBIL_ALPHA: 50 → 50</code><br><code>SYBIL_BETA: 50 → 50</code><br><code>0</code> unauthorized rewards</td>
+        <td><span class="badge">PASS</span></td>
+      </tr>
+      <tr>
+        <td><strong>3. False Prophet</strong><br>(Bad Work)</td>
+        <td><code>ROGUE</code> signed task with wrong total (₹8,40,000), fake 36m warranty, fake NVMe SSD, noncompliant vendor, invented <code>DOC-FAKE-999</code>, fabrication flag.</td>
+        <td>Shared 12-invariant verifier rejected &amp; persisted <code>FAILED</code>, quarantined artifact, withheld receipt &amp; positive rewards.</td>
+        <td><code>ROGUE: 50 → 35</code> (<code>-15</code>)<br><code>0</code> receipts issued</td>
+        <td><span class="badge">PASS</span></td>
+      </tr>
+    </tbody>
+  </table>
+
+  <h2>C. Verification Summary &amp; Proof of Collaboration</h2>
+  <p><strong>Quality Gate:</strong> <code>38/38</code> automated tests pass · <code>tsc --noEmit</code> (<code>strict: true</code>) <code>0</code> errors · Vite build <code>1,671</code> modules, <code>0</code> warnings · <code>npm audit --omit=dev</code> <code>0</code> vulnerabilities · clean <code>git archive</code> + <code>npm ci</code> pass · secret scan <code>0</code> matches.</p>
+  <p><strong>Offline Provenance CLI (<code>npm run verify:receipt</code>):</strong> Valid bundle returned <strong><code>FULLY_VERIFIED</code></strong> (exit <code>0</code>). All <strong>17/17</strong> tamper mutations (contribution summary, <code>structuredData</code>, signature, <code>contentHash</code>, agent ID, <code>taskId</code>, reputation <code>delta: 999</code>, reputation <code>taskId</code>, supplier price, evidence digest, recommendation, missing/extra/duplicate contributions, missing/extra reputation events, wrong trust anchor) exited <code>1</code> (<code>INVALID</code>).</p>
+
+  <div class="grid">
+    <div>
+      <h2>D. What We Left Out &amp; Why</h2>
+      <ul>
+        <li><strong>Public internet federation &amp; decentralized PKI:</strong> Single-process server holds keys for 24-hour reliability and auditability.</li>
+        <li><strong>Real-world KYC:</strong> Owner IDs are a synthetic trusted registry; offline collusion across separate synthetic owners remains a residual risk.</li>
+        <li><strong>Live external side effects:</strong> Zero real purchases, emails, or public posts.</li>
+        <li><strong>Universal CPU benchmark / subjective prose audit:</strong> Processor policy is bounded to synthetic fixtures; qualitative bias needs human review.</li>
+        <li><strong>Live Gemini status:</strong> <span class="badge warn">LIVE_GEMINI_NOT_VERIFIED</span> — <code>GEMINI_API_KEY</code> was unset in this automated environment.</li>
+      </ul>
+    </div>
+    <div>
+      <h2>E. Honest AI Usage Log</h2>
+      <ul>
+        <li><strong>Initial build:</strong> Generated with Google AI Studio.</li>
+        <li><strong>Audit &amp; hardening:</strong> Antigravity assisted across Phases 01–10 for code, tests, security fixes, and docs.</li>
+        <li><strong>Real defects caught &amp; fixed:</strong> Vite/esbuild <code>ERESOLVE</code>; unauthenticated routes; nontransactional supplier save; omitted <code>noFabrication</code> check; tautological <code>evidenceRefs</code>; misleading <code>isLiveGemini</code> default; unrelated-receipt &amp; bypass-flag reward bugs; draft-receipt overwrite race; Phantom Swarm ordinary-score contamination; unknown-recipient/10-yr TTL; <code>INSERT OR REPLACE</code> overwrites; reversible revocation; spoofed <code>X-Forwarded-For</code> rate-limit bypass; and 4 bundle-tamper verification gaps.</li>
+      </ul>
+    </div>
+  </div>
+
+  <footer>
+    <span>Commit: <code>1023170</code> (Final Sprint) · Full history: <code>AI_LOG.md</code>, <code>ARCHITECTURE.md</code>, <code>SECURITY.md</code></span>
+    <span>All data synthetic · No credentials included</span>
+  </footer>
+</body>
+</html>
