@@ -163,7 +163,6 @@ function sendAndVerifyHermesMessage(params: {
   const ingress = acceptSignedMessage({
     envelope,
     validTaskIds: new Set([params.task.id]),
-    requiredScopeOverride: params.requiredScope,
   });
 
   if (!ingress.accepted) {

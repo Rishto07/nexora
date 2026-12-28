@@ -86,6 +86,9 @@ function main(): void {
     knownEvidenceHashes,
     knownFinalResultHash,
     knownReputationEventIds,
+    suppliedTaskId: bundle?.taskInput?.taskId,
+    suppliedContributions: bundle?.contributions,
+    suppliedReputationEvents: bundle?.reputationEvents,
   });
 
   console.log(JSON.stringify(report, null, 2));

@@ -11,13 +11,16 @@ import { z } from 'zod';
 import { canonicalJson } from '../shared/domain';
 import type {
   AgentProfile,
+  ContributionArtifact,
   EnvelopeVerificationResult,
   MessageType,
   PermissionScope,
+  PortableVerificationBundle,
   ProofOfCollaborationReceipt,
   ProofReceiptPayload,
   ReceiptVerificationLevel,
   ReceiptVerificationReport,
+  ReputationEvent,
   SignedEnvelope,
 } from '../shared/types';
 
@@ -98,9 +101,57 @@ const receiptPayloadSchema = z.object({
   recommendedSupplierId: z.string().min(1).max(120).nullable(),
   recommendedGrandTotalPaise: z.number().int().min(0).nullable(),
   reputationEventRefs: z.array(z.string().min(2).max(120)).max(24),
+  reputationEventDigests: z
+    .array(
+      z.object({
+        id: z.string().min(2).max(120),
+        sha256: sha256Schema,
+      })
+    )
+    .max(24)
+    .optional(),
   issuedAt: z.string().refine((v) => !Number.isNaN(Date.parse(v)), 'Invalid ISO timestamp'),
   trustAnchorFingerprint: z.string().min(8).max(120),
 });
+
+export function computeReputationEventDigest(evt: ReputationEvent): string {
+  return sha256Hex(
+    canonicalJson({
+      id: evt.id,
+      agentId: evt.agentId,
+      agentName: evt.agentName,
+      previousScore: evt.previousScore,
+      newScore: evt.newScore,
+      delta: evt.delta,
+      eventType: evt.eventType,
+      accepted: evt.accepted,
+      reason: evt.reason,
+      taskId: evt.taskId,
+      evidenceRef: evt.evidenceRef,
+      rewardKey: evt.rewardKey,
+      timestamp: evt.timestamp,
+    })
+  );
+}
+
+export function computeContributionArtifactDigest(
+  artifact: Omit<ContributionArtifact, 'contentHash' | 'signature' | 'signedByPublicKey'>
+): string {
+  return sha256Hex(
+    JSON.stringify({
+      id: artifact.id,
+      taskId: artifact.taskId,
+      agentId: artifact.agentId,
+      agentName: artifact.agentName,
+      stage: artifact.stage,
+      summary: artifact.summary,
+      structuredData: artifact.structuredData,
+      evidenceRefs: artifact.evidenceRefs,
+      modelUsed: artifact.modelUsed,
+      createdAt: artifact.createdAt,
+    })
+  );
+}
 
 const proofReceiptSchema = z.object({
   payload: receiptPayloadSchema,
@@ -556,6 +607,10 @@ export function verifyProofReceipt(params: {
   knownEvidenceHashes?: Map<string, string>;
   knownFinalResultHash?: string;
   knownReputationEventIds?: Set<string>;
+  knownReputationEventDigests?: Map<string, string>;
+  suppliedTaskId?: string;
+  suppliedContributions?: ContributionArtifact[];
+  suppliedReputationEvents?: ReputationEvent[];
 }): ReceiptVerificationReport {
   const {
     receipt: rawReceipt,
@@ -566,6 +621,10 @@ export function verifyProofReceipt(params: {
     knownEvidenceHashes,
     knownFinalResultHash,
     knownReputationEventIds,
+    knownReputationEventDigests,
+    suppliedTaskId,
+    suppliedContributions,
+    suppliedReputationEvents,
   } = params;
   const checks: ReceiptVerificationReport['checks'] = [];
   const timestamp = new Date().toISOString();
@@ -710,7 +769,7 @@ export function verifyProofReceipt(params: {
       : 'Signature verification failed — receipt payload or signature was altered after issuance',
   });
 
-  // 4. Verify contribution signatures & participant key identity bindings
+  // 4. Verify contribution signatures, exact set equality, and canonical content recomputation
   const agentKeyMap = new Map(
     receipt.payload.participatingAgents.map((a) => [a.agentId, a.publicKeyPem])
   );
@@ -737,28 +796,65 @@ export function verifyProofReceipt(params: {
       }
     }
   }
+  if (contribStatus === 'PASS' && suppliedContributions) {
+    if (suppliedContributions.length !== receipt.payload.contributions.length) {
+      contribStatus = 'FAIL';
+      contribDetail = `Contribution set size mismatch (receipt=${receipt.payload.contributions.length}, bundle=${suppliedContributions.length})`;
+    } else {
+      const receiptContribById = new Map(receipt.payload.contributions.map((c) => [c.id, c]));
+      for (const art of suppliedContributions) {
+        const expected = receiptContribById.get(art.id);
+        if (!expected) {
+          contribStatus = 'FAIL';
+          contribDetail = `Bundle contains extra contribution "${art.id}" not signed in receipt`;
+          break;
+        }
+        if (art.taskId !== receipt.payload.taskId) {
+          contribStatus = 'FAIL';
+          contribDetail = `Contribution "${art.id}" taskId "${art.taskId}" does not match receipt taskId "${receipt.payload.taskId}"`;
+          break;
+        }
+        if (art.agentId !== expected.agentId) {
+          contribStatus = 'FAIL';
+          contribDetail = `Contribution "${art.id}" agentId mismatch`;
+          break;
+        }
+        const recomputed = computeContributionArtifactDigest(art);
+        if (recomputed !== art.contentHash || recomputed !== expected.contentHash) {
+          contribStatus = 'FAIL';
+          contribDetail = `Contribution "${art.id}" recomputed content digest does not match signed receipt hash (content tampered!)`;
+          break;
+        }
+      }
+    }
+  }
   checks.push({
     id: 'contribution_integrity',
-    label: 'Contribution Signature Integrity',
+    label: 'Contribution Signature & Content Integrity',
     passed: contribStatus === 'PASS',
     status: contribStatus,
     detail: contribDetail,
   });
 
-  // 5. Task input binding
-  const taskBindingStatus: 'PASS' | 'FAIL' | 'NOT_CHECKED' = !knownTaskInputHash
-    ? 'NOT_CHECKED'
-    : receipt.payload.taskInputHash === knownTaskInputHash
-      ? 'PASS'
-      : 'FAIL';
+  // 5. Task input binding (also binds bundle taskInput.taskId === receipt.payload.taskId)
+  const taskIdMatches =
+    suppliedTaskId === undefined || suppliedTaskId === receipt.payload.taskId;
+  const taskBindingStatus: 'PASS' | 'FAIL' | 'NOT_CHECKED' = !taskIdMatches
+    ? 'FAIL'
+    : !knownTaskInputHash
+      ? 'NOT_CHECKED'
+      : receipt.payload.taskInputHash === knownTaskInputHash
+        ? 'PASS'
+        : 'FAIL';
   checks.push({
     id: 'task_binding',
-    label: 'Task Input Hash Binding',
+    label: 'Task Input Hash & ID Binding',
     passed: taskBindingStatus !== 'FAIL',
     status: taskBindingStatus,
-    detail:
-      taskBindingStatus === 'PASS'
-        ? 'Receipt taskInputHash matches original recorded procurement task'
+    detail: !taskIdMatches
+      ? `Exported taskId "${suppliedTaskId}" does NOT match signed receipt taskId "${receipt.payload.taskId}"`
+      : taskBindingStatus === 'PASS'
+        ? 'Receipt taskId and taskInputHash match original recorded procurement task'
         : taskBindingStatus === 'FAIL'
           ? 'Receipt taskInputHash does NOT match the original recorded procurement input'
           : 'No server/bundle baseline supplied — task input binding NOT_CHECKED',
@@ -819,22 +915,77 @@ export function verifyProofReceipt(params: {
           : 'No baseline final result supplied — finalResultHash NOT_CHECKED',
   });
 
-  // 8. Reputation event references check
+  // 8. Reputation event references & full content-digest binding
   let repStatus: 'PASS' | 'FAIL' | 'NOT_CHECKED' = 'NOT_CHECKED';
   let repDetail = 'No baseline reputation ledger supplied — reputationEventRefs NOT_CHECKED';
-  if (knownReputationEventIds) {
+  const signedRepDigests = receipt.payload.reputationEventDigests;
+  if (suppliedReputationEvents) {
+    if (suppliedReputationEvents.length !== receipt.payload.reputationEventRefs.length) {
+      repStatus = 'FAIL';
+      repDetail = `Reputation event count mismatch (receipt=${receipt.payload.reputationEventRefs.length}, bundle=${suppliedReputationEvents.length})`;
+    } else if (!signedRepDigests && receipt.payload.reputationEventRefs.length > 0) {
+      // Legacy v1 receipt without signed reputationEventDigests cannot be FULLY_VERIFIED
+      repStatus = 'NOT_CHECKED';
+      repDetail = 'Legacy receipt lacks signed reputationEventDigests; cannot authenticate full reputation event contents';
+    } else {
+      const expectedDigestMap = new Map((signedRepDigests ?? []).map((d) => [d.id, d.sha256]));
+      const refSet = new Set(receipt.payload.reputationEventRefs);
+      repStatus = 'PASS';
+      repDetail = `All ${suppliedReputationEvents.length} reputation event(s) match signed digests, taskId, and participants`;
+      for (const evt of suppliedReputationEvents) {
+        if (!refSet.has(evt.id)) {
+          repStatus = 'FAIL';
+          repDetail = `Exported reputation event "${evt.id}" is not referenced in signed receipt`;
+          break;
+        }
+        if (evt.taskId !== receipt.payload.taskId) {
+          repStatus = 'FAIL';
+          repDetail = `Reputation event "${evt.id}" taskId "${evt.taskId}" does not match receipt taskId "${receipt.payload.taskId}"`;
+          break;
+        }
+        if (!participantIds.has(evt.agentId)) {
+          repStatus = 'FAIL';
+          repDetail = `Reputation event "${evt.id}" references nonparticipant agent "${evt.agentId}"`;
+          break;
+        }
+        const expectedDigest = expectedDigestMap.get(evt.id);
+        const actualDigest = computeReputationEventDigest(evt);
+        if (!expectedDigest || actualDigest !== expectedDigest) {
+          repStatus = 'FAIL';
+          repDetail = `Reputation event "${evt.id}" canonical digest mismatch (event fields such as delta/score were tampered!)`;
+          break;
+        }
+      }
+    }
+  } else if (knownReputationEventIds) {
     const missing = receipt.payload.reputationEventRefs.filter(
       (id) => !knownReputationEventIds.has(id)
     );
-    repStatus = missing.length === 0 ? 'PASS' : 'FAIL';
-    repDetail =
-      repStatus === 'PASS'
-        ? `All ${receipt.payload.reputationEventRefs.length} reputation event reference(s) match committed ledger`
-        : `Unknown/uncommitted reputationEventRefs: ${missing.join(', ')}`;
+    if (missing.length > 0) {
+      repStatus = 'FAIL';
+      repDetail = `Unknown/uncommitted reputationEventRefs: ${missing.join(', ')}`;
+    } else if (signedRepDigests && knownReputationEventDigests) {
+      const mismatch = signedRepDigests.find(
+        (d) => knownReputationEventDigests.get(d.id) !== d.sha256
+      );
+      if (mismatch) {
+        repStatus = 'FAIL';
+        repDetail = `Reputation event "${mismatch.id}" digest mismatch against committed ledger`;
+      } else {
+        repStatus = 'PASS';
+        repDetail = `All ${receipt.payload.reputationEventRefs.length} reputation event reference(s) and digests match committed ledger`;
+      }
+    } else if (receipt.payload.reputationEventRefs.length > 0 && !signedRepDigests) {
+      repStatus = 'NOT_CHECKED';
+      repDetail = 'Legacy receipt lacks signed reputationEventDigests; reference existence checked only';
+    } else {
+      repStatus = 'PASS';
+      repDetail = 'Zero reputation events referenced (verified)';
+    }
   }
   checks.push({
     id: 'reputation_event_refs',
-    label: 'Reputation Event Reference Check',
+    label: 'Reputation Event Digest & Binding Check',
     passed: repStatus !== 'FAIL',
     status: repStatus,
     detail: repDetail,

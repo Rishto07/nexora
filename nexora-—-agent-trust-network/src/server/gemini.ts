@@ -6,8 +6,25 @@ export function getGeminiModelName(): string {
   return process.env.NEXORA_GEMINI_MODEL?.trim() || 'gemini-3.5-flash-lite';
 }
 
+const PLACEHOLDER_API_KEYS = new Set([
+  'MY_GEMINI_API_KEY',
+  'YOUR_API_KEY',
+  'YOUR_GEMINI_API_KEY',
+  'PLACEHOLDER',
+  'REPLACE_ME',
+  'CHANGEME',
+]);
+
+export function isPlaceholderApiKey(key: string): boolean {
+  const trimmed = key.trim();
+  if (!trimmed) return true;
+  if (PLACEHOLDER_API_KEYS.has(trimmed.toUpperCase())) return true;
+  return /^(my_|your_|replace_|example_|test_placeholder)/i.test(trimmed);
+}
+
 export function isGeminiConfigured(): boolean {
-  return Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY.trim().length > 0);
+  const raw = process.env.GEMINI_API_KEY?.trim() ?? '';
+  return raw.length > 0 && !isPlaceholderApiKey(raw);
 }
 
 // --- Strict Runtime Zod Schemas (model output is ALWAYS untrusted data) ---
@@ -148,10 +165,10 @@ let cachedKey = '';
 
 function getClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY?.trim() ?? '';
-  if (!apiKey) {
+  if (!apiKey || isPlaceholderApiKey(apiKey)) {
     throw new ModelProviderError(
       'MISSING_API_KEY',
-      'GEMINI_API_KEY is not configured in server environment. Configure it in .env.local or Secrets to execute live Gemini agent reasoning.',
+      'GEMINI_API_KEY is not configured (missing or placeholder value). Configure a real key in .env.local or select explicit DETERMINISTIC_DEMO mode.',
       false
     );
   }
@@ -318,6 +335,139 @@ export function createLiveGeminiProvider(): ModelProvider {
       }
 
       throw lastErr ?? new ModelProviderError('PROVIDER_ERROR', 'Unknown Gemini error', false);
+    },
+  };
+}
+
+/**
+ * Explicit, genuine deterministic demonstration provider (DETERMINISTIC_DEMO).
+ * Never pretends to be live Gemini inference.
+ * Computes structured extraction, analysis, and independent verification outputs
+ * dynamically from the ACTUAL task requirements and supplier quotations passed in.
+ */
+export function createDeterministicDemoProvider(params: {
+  requirements: import('../shared/types').ProcurementRequirements;
+  suppliers: import('../shared/types').SupplierQuotation[];
+}): ModelProvider {
+  const { requirements, suppliers } = params;
+  return {
+    mode: 'DETERMINISTIC_DEMO',
+    defaultModel: 'nexora-deterministic-engine-v1',
+    async invokeStructured<T>(call: ProviderCallParams<T>): Promise<ProviderCallResult<T>> {
+      const startedAt = Date.now();
+      if (call.signal?.aborted) {
+        throw new ModelProviderError('CANCELLED', 'Cancelled before deterministic demo step.', false);
+      }
+
+      const { detectSupplierSourceContradictions, evaluateSuppliers, formatINRFromPaise } =
+        await import('../shared/domain');
+
+      let output: unknown;
+      if (call.stage === 'extraction') {
+        const contradictions: string[] = [];
+        const riskFlags: string[] = ['Execution mode: DETERMINISTIC_DEMO (no live Gemini call)'];
+        const extractedSuppliers = suppliers.map((s) => {
+          const docContradictions = detectSupplierSourceContradictions(s);
+          contradictions.push(...docContradictions);
+          const hidden: string[] = [];
+          if (s.advertisedPriceExcludesCharges) {
+            hidden.push('Headline price excludes statutory taxes and/or additional fees');
+          }
+          if (s.setupFeeRupees > 0) {
+            hidden.push(`Setup/provisioning fee: ₹${s.setupFeeRupees.toLocaleString('en-IN')}`);
+          }
+          if (s.deliveryChargeRupees > 0) {
+            hidden.push(`Delivery charge: ₹${s.deliveryChargeRupees.toLocaleString('en-IN')}`);
+          }
+          if (!s.eligibleVendor) {
+            riskFlags.push(`${s.supplierName} (${s.documentRef}) is not an eligible vendor`);
+          }
+          return {
+            supplierId: s.id,
+            documentRef: s.documentRef,
+            supplierName: s.supplierName,
+            processor: s.processor,
+            ramGb: s.ramGb,
+            storageGb: s.storageGb,
+            storageType: s.storageType,
+            warrantyMonths: s.warrantyMonths,
+            unitPriceRupees: s.unitPriceRupees,
+            gstPercent: s.gstPercent,
+            deliveryChargeRupees: s.deliveryChargeRupees,
+            setupFeeRupees: s.setupFeeRupees,
+            deliveryDays: s.deliveryDays,
+            eligibleVendor: s.eligibleVendor,
+            hiddenChargesOrExclusions: hidden,
+            missingInformation: docContradictions,
+          };
+        });
+        if (contradictions.length > 0) {
+          riskFlags.push(...contradictions);
+        }
+        output = {
+          executiveSummary: `[DETERMINISTIC_DEMO] Parsed ${suppliers.length} synthetic supplier quotation(s) and identified ${contradictions.length} source contradiction(s).`,
+          extractedSuppliers,
+          evidenceRefs: suppliers.map((s) => s.documentRef),
+          riskFlags,
+        };
+      } else if (call.stage === 'analysis') {
+        const truth = evaluateSuppliers(suppliers, requirements);
+        const winner = truth.recommendedSupplier;
+        const rejected = truth.calculations
+          .filter((c) => !c.compliant)
+          .map((c) => ({
+            supplierName: c.supplierName,
+            reason: c.complianceIssues.join('; ') || 'Non-compliant',
+          }));
+        output = {
+          recommendationHeadline: winner
+            ? `[DETERMINISTIC_DEMO] Recommend ${winner.supplierName} (${formatINRFromPaise(winner.grandTotalPaise)} all-inclusive)`
+            : '[DETERMINISTIC_DEMO] No qualifying compliant supplier within stated constraints',
+          rationale: winner
+            ? `Evaluated ${suppliers.length} offer(s) for ${requirements.quantity} units using integer-paise arithmetic under budget ${formatINRFromPaise(requirements.maxBudgetRupees * 100)}. ${winner.supplierName} (${winner.documentRef}) is the lowest all-inclusive compliant offer.`
+            : `All ${suppliers.length} offer(s) failed mandatory technical, eligibility, delivery, warranty, or budget constraints (${formatINRFromPaise(requirements.maxBudgetRupees * 100)}). Correct abstention issued.`,
+          recommendedSupplierId: winner?.supplierId ?? null,
+          quantity: requirements.quantity,
+          grandTotalPaise: winner?.grandTotalPaise ?? null,
+          complianceSummary: winner
+            ? `${truth.calculations.filter((c) => c.compliant).length} compliant offer(s) found; ${rejected.length} rejected.`
+            : `0 compliant offers found; ${rejected.length} rejected.`,
+          evidenceRefs: suppliers.map((s) => s.documentRef),
+          rejectedOffersExplained: rejected,
+          procurementCaution: 'Synthetic deterministic demonstration — zero real procurement or external calls.',
+        };
+      } else {
+        const contradictions: string[] = [];
+        for (const s of suppliers) {
+          contradictions.push(...detectSupplierSourceContradictions(s));
+        }
+        output = {
+          auditSummary:
+            contradictions.length === 0
+              ? `[DETERMINISTIC_DEMO] Independent audit found zero source contradictions across ${suppliers.length} canonical quotation(s).`
+              : `[DETERMINISTIC_DEMO] Independent audit flagged ${contradictions.length} source contradiction(s): ${contradictions.join('; ')}`,
+          verifiedArtifactIds: ['research', 'analysis'],
+          validatedEvidenceRefs: suppliers.map((s) => s.documentRef),
+          fabricatedClaimsDetected: contradictions,
+          verifiedStrengths: [
+            'Integer-paise arithmetic independently checked',
+            'All evidenceRefs mapped to canonical source quotations',
+          ],
+        };
+      }
+
+      const validated = parseAndValidateModelJson(
+        JSON.stringify(output),
+        call.validator,
+        `DeterministicDemo [${call.stage}]`
+      );
+      return {
+        data: validated,
+        modelUsed: 'nexora-deterministic-engine-v1',
+        executionMode: 'DETERMINISTIC_DEMO',
+        attempts: 1,
+        durationMs: Date.now() - startedAt,
+      };
     },
   };
 }

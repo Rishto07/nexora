@@ -371,8 +371,8 @@ export default function App() {
               defaultRequirements={state.defaultRequirements}
               tasks={state.tasks}
               network={state.network}
-              onRunTask={async (requirements, suppliers) => {
-                const res = await api.runTask(requirements, suppliers);
+              onRunTask={async (requirements, suppliers, executionMode) => {
+                const res = await api.runTask(requirements, suppliers, executionMode);
                 setState((prev) =>
                   prev ? { ...prev, tasks: [res.task, ...prev.tasks] } : prev
                 );

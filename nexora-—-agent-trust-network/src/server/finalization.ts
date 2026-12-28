@@ -15,7 +15,7 @@ import type {
   TaskRecord,
   VerificationVerdict,
 } from '../shared/types';
-import { sha256Hex, signProofReceipt } from './crypto';
+import { computeReputationEventDigest, sha256Hex, signProofReceipt } from './crypto';
 import { nexoraDb } from './db';
 
 export type FinalizationFaultStage =
@@ -291,6 +291,10 @@ export function finalizeVerifiedTask(
       recommendedSupplierId: task.recommendedSupplierId,
       recommendedGrandTotalPaise: expectedGrandTotalPaise,
       reputationEventRefs: preparedEvents.map((e) => e.id),
+      reputationEventDigests: preparedEvents.map((e) => ({
+        id: e.id,
+        sha256: computeReputationEventDigest(e),
+      })),
       issuedAt: now,
       trustAnchorFingerprint: trustAnchor.fingerprint,
     };

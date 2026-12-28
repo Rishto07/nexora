@@ -151,8 +151,11 @@ test('permanent credential revocation prevents reactivation while preserving his
     () => nexoraDb.updateAgentStatus(probe.id, 'active', 'TEST', 'Attempt reactivate'),
     /permanently revoked/i
   );
-  // New action rejected by ingress
-  const postRevRes = acceptSignedMessage({ envelope: envBefore });
+  // New action rejected by ingress (pass validTaskIds so check reaches AGENT_REVOKED)
+  const postRevRes = acceptSignedMessage({
+    envelope: envBefore,
+    validTaskIds: new Set([envBefore.taskId]),
+  });
   assert.equal(postRevRes.accepted, false);
   assert.equal(postRevRes.verification.code, 'AGENT_REVOKED');
 });

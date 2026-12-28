@@ -1,6 +1,5 @@
 import type {
   EnvelopeVerificationResult,
-  PermissionScope,
   SignedEnvelope,
 } from '../shared/types';
 import { REQUIRED_SCOPE_BY_MESSAGE_TYPE, verifySignedEnvelope } from './crypto';
@@ -15,35 +14,105 @@ export interface IngressResult {
  * Shared authoritative Hermes message ingress (Project HERMES).
  * Used identically by legitimate multi-agent collaboration and adversarial Impostor probes.
  *
- * Enforces:
- * - Sender & recipient lookup and status validation (active only)
- * - Server-derived scope mapping per message type
- * - Task existence check
- * - Max lifetime, expiration, and clock-skew enforcement
- * - Ed25519 signature & payload digest verification
- * - Atomic nonce consumption + append-only accepted message insert
- * - Separate message_rejections persistence (never overwrites accepted messages!)
+ * Security invariants:
+ * - Handles null / non-object envelopes safely without throwing
+ * - Derives required scopes strictly from server-owned REQUIRED_SCOPE_BY_MESSAGE_TYPE
+ *   (caller-supplied scope overrides are prohibited)
+ * - Always validates task existence against SQLite when validTaskIds is omitted
+ * - Rejects CANCELLED / FAILED tasks for protected task-action messages
+ * - Enforces sender & recipient existence and active status
+ * - Atomically consumes nonce and appends accepted messages (rejections stored separately)
  */
 export function acceptSignedMessage(params: {
   envelope: SignedEnvelope;
   validTaskIds?: Set<string>;
-  requiredScopeOverride?: PermissionScope;
   nowMs?: number;
 }): IngressResult {
-  const { envelope, validTaskIds, requiredScopeOverride, nowMs } = params;
+  const { envelope, validTaskIds, nowMs } = params;
+  const verifiedAt = new Date(nowMs ?? Date.now()).toISOString();
+
+  // Guard null / non-object envelope safely BEFORE touching properties
+  if (!envelope || typeof envelope !== 'object' || Array.isArray(envelope)) {
+    const verification: EnvelopeVerificationResult = {
+      valid: false,
+      code: 'MALFORMED_PAYLOAD',
+      reason: 'Envelope must be a non-null JSON object',
+      senderId: 'unknown',
+      verifiedAt,
+    };
+    nexoraDb.recordMessage(
+      {
+        protocolVersion: 'nexora.hermes.v1',
+        messageId: 'unknown',
+        senderAgentId: 'unknown',
+        recipientAgentId: 'unknown',
+        messageType: 'ATTACK_PROBE',
+        taskId: 'unknown',
+        timestamp: verifiedAt,
+        expiresAt: verifiedAt,
+        nonce: '',
+        payload: null,
+        payloadHash: '',
+        signature: '',
+      },
+      false,
+      verification.code,
+      verification.reason
+    );
+    return { accepted: false, verification };
+  }
+
+  // Authoritative task lookup when caller does not supply an isolated synthetic task allowlist
+  let effectiveValidTaskIds = validTaskIds;
+  if (!effectiveValidTaskIds) {
+    if (typeof envelope.taskId !== 'string' || !envelope.taskId.trim()) {
+      const verification: EnvelopeVerificationResult = {
+        valid: false,
+        code: 'INVALID_TASK_REF',
+        reason: 'Missing or empty taskId in envelope',
+        senderId: typeof envelope.senderAgentId === 'string' ? envelope.senderAgentId : 'unknown',
+        verifiedAt,
+      };
+      nexoraDb.recordMessage(envelope, false, verification.code, verification.reason);
+      return { accepted: false, verification };
+    }
+    const dbTask = nexoraDb.getTaskById(envelope.taskId);
+    if (!dbTask) {
+      const verification: EnvelopeVerificationResult = {
+        valid: false,
+        code: 'INVALID_TASK_REF',
+        reason: `Task "${envelope.taskId}" does not exist in authoritative ledger`,
+        senderId: typeof envelope.senderAgentId === 'string' ? envelope.senderAgentId : 'unknown',
+        verifiedAt,
+      };
+      nexoraDb.recordMessage(envelope, false, verification.code, verification.reason);
+      return { accepted: false, verification };
+    }
+    if (dbTask.state === 'CANCELLED' || dbTask.state === 'FAILED') {
+      const verification: EnvelopeVerificationResult = {
+        valid: false,
+        code: 'INVALID_TASK_REF',
+        reason: `Task "${envelope.taskId}" is in terminal state "${dbTask.state}" and cannot accept messages`,
+        senderId: typeof envelope.senderAgentId === 'string' ? envelope.senderAgentId : 'unknown',
+        verifiedAt,
+      };
+      nexoraDb.recordMessage(envelope, false, verification.code, verification.reason);
+      return { accepted: false, verification };
+    }
+    effectiveValidTaskIds = new Set([dbTask.id]);
+  }
 
   const senderAgent =
-    envelope && typeof envelope.senderAgentId === 'string'
+    typeof envelope.senderAgentId === 'string'
       ? nexoraDb.getAgentById(envelope.senderAgentId)
       : null;
   const recipientAgent =
-    envelope && typeof envelope.recipientAgentId === 'string'
+    typeof envelope.recipientAgentId === 'string'
       ? nexoraDb.getAgentById(envelope.recipientAgentId)
       : null;
 
-  const requiredScope =
-    requiredScopeOverride ??
-    (envelope ? REQUIRED_SCOPE_BY_MESSAGE_TYPE[envelope.messageType] : undefined);
+  // Strictly server-derived permission scope (no caller override!)
+  const requiredScope = REQUIRED_SCOPE_BY_MESSAGE_TYPE[envelope.messageType];
 
   const verification = verifySignedEnvelope({
     envelope,
@@ -53,7 +122,7 @@ export function acceptSignedMessage(params: {
     requiredScope,
     hasNonceBeenUsed: (n) => nexoraDb.hasNonceBeenUsed(n),
     hasMessageIdBeenUsed: (id) => nexoraDb.hasMessageIdBeenUsed(id),
-    validTaskIds,
+    validTaskIds: effectiveValidTaskIds,
     nowMs,
   });
 
@@ -88,7 +157,7 @@ export function acceptSignedMessage(params: {
       code,
       reason: msg,
       senderId: envelope.senderAgentId,
-      verifiedAt: new Date(nowMs ?? Date.now()).toISOString(),
+      verifiedAt,
     };
     nexoraDb.recordMessage(envelope, false, code, msg);
     return { accepted: false, verification: failVerification };

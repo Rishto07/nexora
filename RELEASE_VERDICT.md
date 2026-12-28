@@ -1,16 +1,16 @@
 # RELEASE VERDICT — NEXORA (Dumroo Hackathon 2026, Problem 2)
 
-**Date:** 28 December 2026 (~13:10 IST)  
+**Date:** 28 December 2026 (~13:34 IST)  
 **Hard Deadline:** 28 December 2026, 7:00 PM IST  
-**Verdict:** **`CONDITIONAL_READY`**
+**Verdict:** **`SENTINEL_NEXUS_CONDITIONAL`** (`CONDITIONAL_READY`)
 
-## Why `CONDITIONAL_READY` (Honest Assessment)
+## Why `SENTINEL_NEXUS_CONDITIONAL` (Honest Assessment)
 
-All engineering, security, verification, persistence, offline provenance CLI, clean-install, and documentation requirements are **complete and verified**:
+All Phase 07 SENTINEL ABSOLUTE security fixes and NEXUS INTELLIGENCE `DETERMINISTIC_DEMO` workflow checks are **complete and verified**:
 
-- `33/33` automated tests pass (`0` failures)
+- `38/38` automated tests pass (`0` failures, including all Phase 07 receipt tamper, lab isolation, ingress, emergency-stop, XFF rate-limit, and `DETERMINISTIC_DEMO` regressions)
 - Strict TypeScript (`tsc --noEmit`, `strict: true`): `0` errors
-- Production build (`vite build`): `1,671` modules, `0` warnings
+- Production build (`vite build`): `1,671` modules, `496ms`, `0` warnings
 - Clean-install reproduction (`git archive HEAD` -> `npm ci` -> `lint` -> `test` -> `build`): all exit `0`
 - All 3 mandatory attacks pass on the live production server (`Impostor 8/8`, `Phantom Swarm 8/8`, `False Prophet persisted FAILED / receiptId: null`)
 - Zero unauthorized positive rewards, zero receipts on rejected work, atomic SQLite finalization verified with 5-stage rollback fault injection

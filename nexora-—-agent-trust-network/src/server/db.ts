@@ -25,7 +25,7 @@ import type {
   SupplierQuotation,
   TaskRecord,
 } from '../shared/types';
-import { generateEd25519Identity, sha256Hex } from './crypto';
+import { computeContributionArtifactDigest, generateEd25519Identity, sha256Hex } from './crypto';
 import { DEFAULT_SUPPLIER_QUOTATIONS } from './fixtures';
 
 const scryptAsync = promisify(scrypt) as (
@@ -810,13 +810,30 @@ class NexoraDatabase {
    * Append-only accepted-message persistence.
    * Rejected attempts are stored separately in message_rejections and NEVER overwrite accepted history.
    */
+  public ensureOwner(owner: OwnerRecord): void {
+    this.db
+      .prepare(
+        `INSERT OR IGNORE INTO owners (id, display_name, organization, email, trust_tier, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        owner.id,
+        owner.displayName,
+        owner.organization,
+        owner.email,
+        owner.trustTier,
+        owner.createdAt
+      );
+  }
+
   public recordMessage(
-    envelope: SignedEnvelope,
+    envelope: Partial<SignedEnvelope> | null | undefined,
     verified: boolean,
     verificationCode: string,
     rejectionReason = ''
   ): void {
-    if (verified) {
+    const safe = envelope && typeof envelope === 'object' ? envelope : {};
+    if (verified && safe.messageId && safe.taskId && safe.senderAgentId && safe.recipientAgentId) {
       this.db
         .prepare(
           `INSERT INTO messages (
@@ -824,13 +841,13 @@ class NexoraDatabase {
           ) VALUES (?, ?, ?, ?, ?, 1, ?, ?)`
         )
         .run(
-          envelope.messageId,
-          envelope.taskId,
-          envelope.senderAgentId,
-          envelope.recipientAgentId,
-          JSON.stringify(envelope),
+          String(safe.messageId),
+          String(safe.taskId),
+          String(safe.senderAgentId),
+          String(safe.recipientAgentId),
+          JSON.stringify(safe),
           verificationCode,
-          envelope.timestamp
+          String(safe.timestamp ?? new Date().toISOString())
         );
     } else {
       this.db
@@ -841,10 +858,10 @@ class NexoraDatabase {
         )
         .run(
           `mrej_${randomUUID().slice(0, 12)}`,
-          envelope.messageId || 'unknown',
-          envelope.taskId || 'unknown',
-          envelope.senderAgentId || 'unknown',
-          envelope.recipientAgentId || 'unknown',
+          typeof safe.messageId === 'string' && safe.messageId ? safe.messageId : 'unknown',
+          typeof safe.taskId === 'string' && safe.taskId ? safe.taskId : 'unknown',
+          typeof safe.senderAgentId === 'string' && safe.senderAgentId ? safe.senderAgentId : 'unknown',
+          typeof safe.recipientAgentId === 'string' && safe.recipientAgentId ? safe.recipientAgentId : 'unknown',
           verificationCode,
           rejectionReason || verificationCode,
           new Date().toISOString()
@@ -1456,19 +1473,7 @@ class NexoraDatabase {
 export const nexoraDb = new NexoraDatabase();
 
 export function createContributionHash(artifact: Omit<ContributionArtifact, 'contentHash' | 'signature' | 'signedByPublicKey'>): string {
-  return sha256Hex(
-    JSON.stringify({
-      id: artifact.id,
-      taskId: artifact.taskId,
-      agentId: artifact.agentId,
-      stage: artifact.stage,
-      summary: artifact.summary,
-      structuredData: artifact.structuredData,
-      evidenceRefs: artifact.evidenceRefs,
-      modelUsed: artifact.modelUsed,
-      createdAt: artifact.createdAt,
-    })
-  );
+  return computeContributionArtifactDigest(artifact);
 }
 
 export type { DiscoveryResult };

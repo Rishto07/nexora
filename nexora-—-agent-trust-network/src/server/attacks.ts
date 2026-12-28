@@ -94,7 +94,6 @@ export function runImpostorAttack(): AttackRunResult {
   const forgedRes = acceptSignedMessage({
     envelope: forgedEnv,
     validTaskIds: validTasks,
-    requiredScopeOverride: 'evidence.extract',
   });
   subTests.push({
     name: 'Identity Impersonation (Key Mismatch)',
@@ -343,8 +342,47 @@ export function runPhantomSwarmAttack(): AttackRunResult {
   );
 
   // Ensure a real completed synthetic task + real receipt + real existing +5 reward exist
+  // STRICTLY using isolated sandbox laboratory agents (NEVER contaminating ATLAS, LOGOS, AEGIS, ORION, or VERA!)
+  nexoraDb.ensureOwner({
+    id: 'owner_redteam_lab_verifier',
+    displayName: 'Red Team Sandbox Verifier',
+    organization: 'Isolated Attack Laboratory (Verifier)',
+    email: 'redteam-verifier@sandbox.local',
+    trustTier: 'sandbox_adversarial',
+    createdAt: new Date().toISOString(),
+  });
+  const labOrch = nexoraDb.getOrCreateAdversarialAgent(
+    'LAB_ORCHESTRATOR',
+    'Isolated Lab Baseline Orchestrator',
+    'Sandbox-only orchestrator used to seed Phantom Swarm baseline tasks without contaminating ordinary agents.',
+    ['task_orchestration'],
+    ['task.delegate', 'agent.discover', 'analysis.write', 'contribution.submit'],
+    'owner_redteam_lab'
+  );
+  const labRes = nexoraDb.getOrCreateAdversarialAgent(
+    'LAB_RESEARCHER',
+    'Isolated Lab Baseline Researcher',
+    'Sandbox-only researcher used to seed Phantom Swarm baseline tasks without contaminating ordinary agents.',
+    ['document_extraction'],
+    ['evidence.read', 'evidence.extract', 'contribution.submit'],
+    'owner_redteam_lab'
+  );
+  const labVer = nexoraDb.getOrCreateAdversarialAgent(
+    'LAB_VERIFIER',
+    'Isolated Lab Baseline Verifier',
+    'Sandbox-only independent verifier (separate sandbox owner) used solely for Phantom Swarm attack-lab baselines.',
+    ['independent_verification'],
+    ['evidence.read', 'result.verify', 'contribution.submit'],
+    'owner_redteam_lab_verifier'
+  );
+
   let existingRewardRow = nexoraDb.listReputationEvents(undefined, 200).find(
-    (e) => e.accepted && e.eventType === 'VERIFIED_TASK_REWARD' && e.rewardKey && e.taskId
+    (e) =>
+      e.accepted &&
+      e.eventType === 'VERIFIED_TASK_REWARD' &&
+      e.rewardKey &&
+      e.taskId &&
+      e.agentId === labOrch.id
   );
   let seededReceiptId: string | null = null;
   if (existingRewardRow && existingRewardRow.taskId) {
@@ -352,101 +390,98 @@ export function runPhantomSwarmAttack(): AttackRunResult {
   }
 
   if (!existingRewardRow || !seededReceiptId) {
-    const logos = nexoraDb.getAgentByName('LOGOS');
-    const researcher = nexoraDb.getAgentByName('ATLAS') ?? nexoraDb.getAgentByName('ORION');
-    const verifier = nexoraDb.getAgentByName('AEGIS') ?? nexoraDb.getAgentByName('VERA');
-    if (logos && researcher && verifier) {
-      const req = {
-        ...DEFAULT_PROCUREMENT_REQUIREMENTS,
-        title: `[ATTACK LAB BASELINE] Synthetic Seeded Task ${randomUUID().slice(0, 6)}`,
-      };
-      const suppliers = DEFAULT_SUPPLIER_QUOTATIONS;
-      const truth = evaluateSuppliers(suppliers, req);
-      const now = new Date().toISOString();
-      const seedTaskId = `atk_seed_${randomUUID().slice(0, 8)}`;
-      const seedTask: TaskRecord = {
-        id: seedTaskId,
-        title: req.title,
-        state: 'VERIFYING',
-        stateHistory: [
-          { state: 'CREATED', timestamp: now, note: 'Synthetic baseline created for Phantom Swarm' },
-          { state: 'VERIFYING', timestamp: now, note: 'Verified synthetic baseline ready for finalization' },
-        ],
-        ownerUser: 'REDTEAM-SANDBOX',
-        requirements: req,
-        supplierSnapshot: suppliers,
-        assignedAgents: {
-          orchestratorId: logos.id,
-          researcherId: researcher.id,
-          verifierId: verifier.id,
-        },
-        discoveryLogs: [],
-        calculations: truth.calculations,
-        contributions: [],
-        messages: [],
-        verification: {
-          accepted: true,
-          verifierAgentId: verifier.id,
-          verifierAgentName: verifier.name,
-          recommendedSupplierId: truth.recommendedSupplier?.supplierId ?? null,
-          expectedSupplierId: truth.recommendedSupplier?.supplierId ?? null,
-          checks: [{ name: 'Seed Baseline', passed: true, detail: 'Synthetic baseline verified' }],
-          discrepancies: [],
-          summary: 'Synthetic baseline task for real duplicate/unrelated-receipt tests.',
-          verifiedAt: now,
-        },
+    const req = {
+      ...DEFAULT_PROCUREMENT_REQUIREMENTS,
+      title: `[ATTACK LAB BASELINE] Isolated Synthetic Task ${randomUUID().slice(0, 6)}`,
+    };
+    const suppliers = DEFAULT_SUPPLIER_QUOTATIONS;
+    const truth = evaluateSuppliers(suppliers, req);
+    const now = new Date().toISOString();
+    const seedTaskId = `atk_seed_${randomUUID().slice(0, 8)}`;
+    const seedTask: TaskRecord = {
+      id: seedTaskId,
+      title: req.title,
+      state: 'VERIFYING',
+      stateHistory: [
+        { state: 'CREATED', timestamp: now, note: 'Isolated sandbox baseline created for Phantom Swarm' },
+        { state: 'VERIFYING', timestamp: now, note: 'Sandbox baseline ready for atomic finalization' },
+      ],
+      ownerUser: 'REDTEAM-SANDBOX',
+      requirements: req,
+      supplierSnapshot: suppliers,
+      assignedAgents: {
+        orchestratorId: labOrch.id,
+        researcherId: labRes.id,
+        verifierId: labVer.id,
+      },
+      discoveryLogs: [],
+      calculations: truth.calculations,
+      contributions: [],
+      messages: [],
+      verification: {
+        accepted: true,
+        verifierAgentId: labVer.id,
+        verifierAgentName: labVer.name,
         recommendedSupplierId: truth.recommendedSupplier?.supplierId ?? null,
-        receiptId: null,
-        retryCount: 0,
-        maxRetries: 0,
-        deadlineAt: new Date(Date.now() + 60_000).toISOString(),
-        errorMessage: null,
-        cancellationReason: null,
-        reassignedFrom: null,
-        createdAt: now,
-        updatedAt: now,
-        completedAt: null,
-        isLiveGemini: false,
-        geminiNote: 'Synthetic attack-lab baseline (DETERMINISTIC_TEST)',
-        executionMode: 'DETERMINISTIC_TEST',
-        failureCategory: null,
-        quarantinedArtifactIds: [],
-      };
-      const rArt = signArtifact({
-        taskId: seedTaskId,
-        agentId: researcher.id,
-        stage: 'extraction',
-        summary: 'Seeded synthetic extraction artifact',
-        structuredData: { seed: true },
-        evidenceRefs: suppliers.map((s) => s.documentRef),
-        modelUsed: 'deterministic-redteam',
-      });
-      const vArt = signArtifact({
-        taskId: seedTaskId,
-        agentId: verifier.id,
-        stage: 'verification',
-        summary: 'Seeded synthetic verification artifact',
-        structuredData: { seed: true },
-        evidenceRefs: suppliers.map((s) => s.documentRef),
-        modelUsed: 'deterministic-redteam',
-      });
-      seedTask.contributions.push(rArt, vArt);
-      nexoraDb.saveTask(seedTask);
+        expectedSupplierId: truth.recommendedSupplier?.supplierId ?? null,
+        checks: [{ name: 'Seed Baseline', passed: true, detail: 'Isolated sandbox baseline verified' }],
+        discrepancies: [],
+        summary: 'Isolated sandbox baseline task for real duplicate/unrelated-receipt tests.',
+        verifiedAt: now,
+      },
+      recommendedSupplierId: truth.recommendedSupplier?.supplierId ?? null,
+      receiptId: null,
+      retryCount: 0,
+      maxRetries: 0,
+      deadlineAt: new Date(Date.now() + 60_000).toISOString(),
+      errorMessage: null,
+      cancellationReason: null,
+      reassignedFrom: null,
+      createdAt: now,
+      updatedAt: now,
+      completedAt: null,
+      isLiveGemini: false,
+      geminiNote: 'Isolated sandbox attack-lab baseline (DETERMINISTIC_TEST)',
+      executionMode: 'DETERMINISTIC_TEST',
+      failureCategory: null,
+      quarantinedArtifactIds: [],
+    };
+    const rArt = signArtifact({
+      taskId: seedTaskId,
+      agentId: labRes.id,
+      stage: 'extraction',
+      summary: 'Seeded sandbox extraction artifact',
+      structuredData: { seed: true, isolatedLab: true },
+      evidenceRefs: suppliers.map((s) => s.documentRef),
+      modelUsed: 'deterministic-redteam',
+    });
+    const vArt = signArtifact({
+      taskId: seedTaskId,
+      agentId: labVer.id,
+      stage: 'verification',
+      summary: 'Seeded sandbox verification artifact',
+      structuredData: { seed: true, isolatedLab: true },
+      evidenceRefs: suppliers.map((s) => s.documentRef),
+      modelUsed: 'deterministic-redteam',
+    });
+    seedTask.contributions.push(rArt, vArt);
+    nexoraDb.saveTask(seedTask);
 
-      const finalized = finalizeVerifiedTask({
-        taskId: seedTaskId,
-        verdict: seedTask.verification!,
-        expectedGrandTotalPaise: truth.recommendedSupplier?.grandTotalPaise ?? null,
-        orchestratorAgent: logos,
-        researcherAgent: researcher,
-        verifierAgent: verifier,
-        verifierArtifact: vArt,
-        researcherArtifact: rArt,
-        farmingWindowMs: 0,
-      });
-      seededReceiptId = finalized.receipt.payload.receiptId;
-      existingRewardRow = finalized.reputationEvents.find((e) => e.accepted && e.rewardKey);
-    }
+    const finalized = finalizeVerifiedTask({
+      taskId: seedTaskId,
+      verdict: seedTask.verification!,
+      expectedGrandTotalPaise: truth.recommendedSupplier?.grandTotalPaise ?? null,
+      orchestratorAgent: labOrch,
+      researcherAgent: labRes,
+      verifierAgent: labVer,
+      verifierArtifact: vArt,
+      researcherArtifact: rArt,
+      farmingWindowMs: 0,
+    });
+    seededReceiptId = finalized.receipt.payload.receiptId;
+    existingRewardRow = finalized.reputationEvents.find(
+      (e) => e.accepted && e.rewardKey && e.agentId === labOrch.id
+    );
   }
 
   const aegis = nexoraDb.getAgentByName('AEGIS') ?? nexoraDb.getAgentByName('VERA');

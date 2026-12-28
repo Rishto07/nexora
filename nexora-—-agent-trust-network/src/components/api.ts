@@ -102,10 +102,14 @@ export function createApiClient(getOperatorToken: () => string | null) {
         suppliers: SupplierQuotation[];
         defaultRequirements: ProcurementRequirements;
       }>('/api/suppliers/reset', { method: 'POST' }),
-    runTask: (requirements: ProcurementRequirements, suppliers: SupplierQuotation[]) =>
+    runTask: (
+      requirements: ProcurementRequirements,
+      suppliers: SupplierQuotation[],
+      executionMode?: 'LIVE_GEMINI' | 'DETERMINISTIC_DEMO'
+    ) =>
       request<{ task: TaskRecord }>('/api/tasks/run', {
         method: 'POST',
-        body: JSON.stringify({ requirements, suppliers }),
+        body: JSON.stringify({ requirements, suppliers, executionMode }),
       }),
     cancelTask: (id: string, reason: string) =>
       request<{ cancelled: boolean; task: TaskRecord | null; network: NetworkControlState }>(

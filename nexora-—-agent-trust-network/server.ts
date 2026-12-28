@@ -24,7 +24,11 @@ import {
   runImpostorAttack,
   runPhantomSwarmAttack,
 } from './src/server/attacks';
-import { sha256Hex, verifyProofReceipt } from './src/server/crypto';
+import {
+  computeReputationEventDigest,
+  sha256Hex,
+  verifyProofReceipt,
+} from './src/server/crypto';
 import {
   nexoraDb,
   SupplierValidationError,
@@ -34,7 +38,11 @@ import {
   DEFAULT_PROCUREMENT_REQUIREMENTS,
   DEFAULT_SUPPLIER_QUOTATIONS,
 } from './src/server/fixtures';
-import { getGeminiModelName, isGeminiConfigured } from './src/server/gemini';
+import {
+  createDeterministicDemoProvider,
+  getGeminiModelName,
+  isGeminiConfigured,
+} from './src/server/gemini';
 import {
   abortAllActiveTasks,
   cancelActiveTaskExecution,
@@ -46,8 +54,13 @@ const app = express();
 app.disable('x-powered-by');
 app.use(express.json({ limit: '512kb' }));
 
-// Trust proxy when deployed behind Cloud Run / reverse proxy
-app.set('trust proxy', 1);
+// Trust proxy ONLY when explicitly configured (prevents spoofed X-Forwarded-For rate-limit bypass)
+const trustProxyFlag = process.env.NEXORA_TRUST_PROXY?.trim().toLowerCase();
+if (trustProxyFlag === '1' || trustProxyFlag === 'true') {
+  app.set('trust proxy', 1);
+} else {
+  app.set('trust proxy', false);
+}
 
 const requirementsSchema = z.object({
   title: z.string().min(3).max(160),
@@ -104,6 +117,7 @@ const operatorLoginSchema = z.object({
 
 const AUTH_RATE_WINDOW_MS = 60_000;
 const AUTH_RATE_MAX_ATTEMPTS = 10;
+const MAX_RATE_LIMIT_ENTRIES = 500;
 const authAttemptsByIp = new Map<string, { count: number; resetAt: number }>();
 
 function isLoopbackAddress(remoteAddress: string | undefined): boolean {
@@ -116,8 +130,20 @@ function isLoopbackAddress(remoteAddress: string | undefined): boolean {
 }
 
 function checkAuthRateLimit(req: Request, res: Response, next: NextFunction): void {
-  const key = req.ip || req.socket.remoteAddress || 'unknown';
+  // Use unspoofable socket IP when trust proxy is not explicitly enabled
+  const useTrustedProxy =
+    process.env.NEXORA_TRUST_PROXY?.trim().toLowerCase() === '1' ||
+    process.env.NEXORA_TRUST_PROXY?.trim().toLowerCase() === 'true';
+  const key = (useTrustedProxy ? req.ip : req.socket.remoteAddress) || req.socket.remoteAddress || 'unknown';
   const now = Date.now();
+  for (const [k, v] of authAttemptsByIp.entries()) {
+    if (now >= v.resetAt) authAttemptsByIp.delete(k);
+  }
+  while (authAttemptsByIp.size >= MAX_RATE_LIMIT_ENTRIES && !authAttemptsByIp.has(key)) {
+    const oldest = authAttemptsByIp.keys().next().value;
+    if (oldest === undefined) break;
+    authAttemptsByIp.delete(oldest);
+  }
   const entry = authAttemptsByIp.get(key);
   if (!entry || now >= entry.resetAt) {
     authAttemptsByIp.set(key, { count: 1, resetAt: now + AUTH_RATE_WINDOW_MS });
@@ -451,10 +477,27 @@ app.get('/api/tasks/:id', (req, res) => {
 });
 
 app.post('/api/tasks/run', requireOperator, async (req, res) => {
+  // Check Emergency Stop & Pause FIRST before any validation or state mutation!
+  if (nexoraDb.getConfig('emergency_stop') === 'true') {
+    res.status(409).json({
+      error:
+        'Cannot launch task while Global Emergency Stop is active. Resume the network in Audit & Controls first.',
+    });
+    return;
+  }
+  if (nexoraDb.getConfig('network_paused') === 'true') {
+    res.status(409).json({
+      error:
+        'Cannot launch task while the network is paused. Resume the network in Audit & Controls first.',
+    });
+    return;
+  }
+
   const parsed = z
     .object({
       requirements: requirementsSchema.optional(),
       suppliers: z.array(supplierSchema).min(1).max(12).optional(),
+      executionMode: z.enum(['LIVE_GEMINI', 'DETERMINISTIC_DEMO']).optional(),
     })
     .safeParse(req.body ?? {});
   if (!parsed.success) {
@@ -475,22 +518,28 @@ app.post('/api/tasks/run', requireOperator, async (req, res) => {
   if (parsed.data.suppliers) {
     try {
       validateSupplierBatch(suppliers);
-      nexoraDb.saveSuppliers(suppliers);
     } catch (err) {
       if (err instanceof SupplierValidationError) {
         res.status(err.statusCode).json({ error: err.message, details: err.details });
         return;
       }
-      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to save suppliers' });
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Invalid supplier batch' });
       return;
     }
   }
+
+  const mode = parsed.data.executionMode ?? 'LIVE_GEMINI';
+  const provider =
+    mode === 'DETERMINISTIC_DEMO'
+      ? createDeterministicDemoProvider({ requirements, suppliers })
+      : undefined;
 
   try {
     const task = await runCollaborationTask({
       requirements,
       suppliers,
       ownerUser: 'Dumroo Hackathon Judge (Synthetic Test Account)',
+      provider,
     });
     res.status(202).json({ task });
   } catch (err) {
@@ -609,13 +658,18 @@ app.post('/api/receipts/verify', (req, res) => {
         )
       : undefined;
 
+  const matchingRepEvents = storedTask
+    ? nexoraDb
+        .listReputationEvents(undefined, 500)
+        .filter((e) => e.taskId === storedTask.id && e.accepted)
+    : [];
+
   const knownReputationEventIds = storedTask
-    ? new Set(
-        nexoraDb
-          .listReputationEvents(undefined, 500)
-          .filter((e) => e.taskId === storedTask.id && e.accepted)
-          .map((e) => e.id)
-      )
+    ? new Set(matchingRepEvents.map((e) => e.id))
+    : undefined;
+
+  const knownReputationEventDigests = storedTask
+    ? new Map(matchingRepEvents.map((e) => [e.id, computeReputationEventDigest(e)]))
     : undefined;
 
   const report = verifyProofReceipt({
@@ -627,6 +681,9 @@ app.post('/api/receipts/verify', (req, res) => {
     knownEvidenceHashes,
     knownFinalResultHash,
     knownReputationEventIds,
+    knownReputationEventDigests,
+    suppliedTaskId: storedTask?.id,
+    suppliedContributions: storedTask?.contributions,
   });
 
   res.status(report.overallValid ? 200 : 400).json(report);

@@ -244,7 +244,7 @@ export interface ContributionArtifact {
   quarantined?: boolean;
 }
 
-export type ExecutionMode = 'LIVE_GEMINI' | 'DETERMINISTIC_TEST';
+export type ExecutionMode = 'LIVE_GEMINI' | 'DETERMINISTIC_DEMO' | 'DETERMINISTIC_TEST';
 
 export type ProviderFailureCategory =
   | 'MISSING_API_KEY'
@@ -390,6 +390,10 @@ export interface ProofReceiptPayload {
   recommendedSupplierId: string | null;
   recommendedGrandTotalPaise: number | null;
   reputationEventRefs: string[];
+  reputationEventDigests?: Array<{
+    id: string;
+    sha256: string;
+  }>;
   issuedAt: string;
   trustAnchorFingerprint: string;
 }

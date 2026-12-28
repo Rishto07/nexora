@@ -48,3 +48,11 @@ Chronological record of actual engineering mistakes found, changes made, and rej
 - **Documentation & submission packaging:** Finalized `README.md`, `ARCHITECTURE.md`, `SECURITY.md`, `SUBMISSION.md` (1-page report), `DEMO_GUIDE.md`, `DEMO_VOICEOVER.md`, `FINALIST_GUIDE.md`, `SUBMISSION_CHECKLIST.md`, `RELEASE_VERDICT.md`, and `PHASE_06_FINAL_DOOMSDAY.md`.
 - **Final quality gate:** Re-verified `npm test` (`33/33`), `npm run lint` (`0` errors), `npm run build` (`0` warnings), and clean submission ZIP packaging from Git (zero secrets, zero `node_modules`, zero runtime DBs).
 - **Honest verdict:** `CONDITIONAL_READY` — disclosed `LIVE_GEMINI_NOT_VERIFIED` (`GEMINI_API_KEY` unset), interactive browser E2E `NOT_TESTED`, PDF export of `SUBMISSION.md`, and demo video recording as the exact remaining human actions before 28 Dec 2026, 7:00 PM IST.
+
+## Phase 07 — SENTINEL ABSOLUTE × NEXUS INTELLIGENCE (28 Dec 2026)
+
+- **Receipt/bundle integrity fixes:** Caught and fixed all 4 independent QA tampering cases (modified contribution `summary`, modified `structuredData`, modified reputation event `delta: 999`, modified `taskInput.taskId`). Unified `createContributionHash` and `computeContributionArtifactDigest` after our own new test caught `agentName` missing from the legacy `db.ts` hash helper!
+- **Phantom Swarm isolation:** Moved baseline task seeding onto dedicated sandbox agents (`LAB_ORCHESTRATOR`, `LAB_RESEARCHER`, `LAB_VERIFIER`) under isolated sandbox owners so `ATLAS`, `LOGOS`, `AEGIS`, `ORION`, and `VERA` are never contaminated.
+- **Ingress, emergency stop & rate-limit fixes:** Made `acceptSignedMessage` null-safe, removed `requiredScopeOverride`, enforced SQLite task lookup, moved emergency-stop check before any mutation in `POST /api/tasks/run`, and disabled unconditional `trust proxy` (using socket IP + bounded map for login rate limiting).
+- **Explicit dual execution modes:** Added placeholder API-key rejection and genuine `DETERMINISTIC_DEMO` mode selectable in UI and `POST /api/tasks/run` (never silently falls back or pretends to be live Gemini).
+- **Verification:** `38/38` tests pass, `tsc --noEmit` (`strict: true`) `0` errors, Vite build `496ms` (`0` warnings), `npm audit --omit=dev` `0` vulnerabilities.

@@ -28,7 +28,8 @@ interface CollaborationViewProps {
   network: NetworkControlState;
   onRunTask: (
     requirements: ProcurementRequirements,
-    suppliers: SupplierQuotation[]
+    suppliers: SupplierQuotation[],
+    executionMode: 'LIVE_GEMINI' | 'DETERMINISTIC_DEMO'
   ) => Promise<TaskRecord>;
   onSaveSuppliers: (suppliers: SupplierQuotation[]) => Promise<void>;
   onResetSuppliers: () => Promise<{
@@ -67,6 +68,9 @@ export function CollaborationView({
   const [error, setError] = useState<string | null>(null);
   const [saveNotice, setSaveNotice] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<'artifacts' | 'math' | 'messages' | 'discovery'>('artifacts');
+  const [executionMode, setExecutionMode] = useState<'LIVE_GEMINI' | 'DETERMINISTIC_DEMO'>(
+    network.geminiConfigured ? 'LIVE_GEMINI' : 'DETERMINISTIC_DEMO'
+  );
 
   useEffect(() => {
     setEditableSuppliers(initialSuppliers);
@@ -103,7 +107,7 @@ export function CollaborationView({
     setSubmitting(true);
     setError(null);
     try {
-      const created = await onRunTask(requirements, editableSuppliers);
+      const created = await onRunTask(requirements, editableSuppliers, executionMode);
       setActiveTaskId(created.id);
       setActiveTab('artifacts');
     } catch (err) {
@@ -153,6 +157,17 @@ export function CollaborationView({
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <select
+            aria-label="Execution Mode"
+            value={executionMode}
+            onChange={(e) =>
+              setExecutionMode(e.target.value as 'LIVE_GEMINI' | 'DETERMINISTIC_DEMO')
+            }
+            className="rounded-lg border border-nx-border bg-nx-surface px-3 py-2 text-xs font-mono text-nx-text"
+          >
+            <option value="DETERMINISTIC_DEMO">Mode: DETERMINISTIC_DEMO</option>
+            <option value="LIVE_GEMINI">Mode: LIVE_GEMINI</option>
+          </select>
           <button
             type="button"
             onClick={() => void handleReset()}
@@ -194,7 +209,7 @@ export function CollaborationView({
       )}
       {!network.geminiConfigured && (
         <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-xs text-amber-200">
-          GEMINI_API_KEY is not configured in the server environment. Live Gemini inference will fail honestly rather than returning simulated dialogue.
+          GEMINI_API_KEY is not configured in the server environment. <strong>LIVE_GEMINI</strong> mode will fail honestly. Use explicit <strong>DETERMINISTIC_DEMO</strong> mode to run the real 3-agent identity, discovery, messaging, verification, reputation, and receipt pipeline with zero fake live-model claims.
         </div>
       )}
 
