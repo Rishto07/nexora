@@ -33,7 +33,11 @@ export type ReputationEventType =
   | 'REJECTED_MISSING_RECEIPT'
   | 'REJECTED_DUPLICATE_REWARD'
   | 'REJECTED_SAME_OWNER_VERIFICATION'
-  | 'REJECTED_REPLAYED_EVENT';
+  | 'REJECTED_REPLAYED_EVENT'
+  | 'REJECTED_UNRELATED_RECEIPT'
+  | 'REJECTED_NONPARTICIPANT'
+  | 'REJECTED_UNAUTHORIZED_REVIEWER'
+  | 'REJECTED_FARMING_DUPLICATE';
 
 export type PermissionScope =
   | 'evidence.read'
@@ -326,6 +330,7 @@ export interface TaskRecord {
   executionMeta?: ModelExecutionMeta;
   failureCategory?: ProviderFailureCategory | null;
   quarantinedArtifactIds?: string[];
+  rewardSuppressedReason?: string | null;
 }
 
 export interface ReputationEvent {

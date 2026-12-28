@@ -112,14 +112,42 @@ class NexoraDatabase {
   public readonly db: DatabaseSync;
   private readonly sseClients = new Set<(event: string, data: unknown) => void>();
   private readonly operatorSessions = new Map<string, { label: string; createdAt: number }>();
+  private inTransaction = false;
 
   constructor() {
     fs.mkdirSync(DATA_DIR, { recursive: true });
     this.db = new DatabaseSync(DB_PATH);
     this.db.exec('PRAGMA journal_mode = WAL;');
     this.db.exec('PRAGMA foreign_keys = ON;');
+    this.db.exec('PRAGMA busy_timeout = 5000;');
     this.migrate();
     this.seedIfNeeded();
+  }
+
+  /**
+   * Executes a synchronous callback inside a single SQLite BEGIN IMMEDIATE transaction.
+   * Prevents accidental nested transactions and always rolls back on error.
+   */
+  public runInTransaction<T>(fn: () => T): T {
+    if (this.inTransaction) {
+      throw new Error('Nested SQLite transaction rejected: already inside an active transaction.');
+    }
+    this.db.exec('BEGIN IMMEDIATE;');
+    this.inTransaction = true;
+    try {
+      const result = fn();
+      this.db.exec('COMMIT;');
+      this.inTransaction = false;
+      return result;
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK;');
+      } catch {
+        // Ignore rollback error if transaction was already closed
+      }
+      this.inTransaction = false;
+      throw err;
+    }
   }
 
   public subscribe(listener: (event: string, data: unknown) => void): () => void {
@@ -260,7 +288,24 @@ class NexoraDatabase {
         data_json TEXT NOT NULL,
         sort_order INTEGER NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS task_reward_fingerprints (
+        input_hash TEXT PRIMARY KEY,
+        first_task_id TEXT NOT NULL,
+        rewarded_at TEXT NOT NULL
+      );
     `);
+
+    // Safe additive migration: enforce one authoritative final receipt per task
+    // only when no legacy duplicate task_id rows exist (never deletes user data).
+    const dupRow = this.db
+      .prepare(
+        `SELECT task_id, COUNT(*) as c FROM receipts GROUP BY task_id HAVING c > 1 LIMIT 1`
+      )
+      .get() as { task_id: string; c: number } | undefined;
+    if (!dupRow) {
+      this.db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_receipts_task_id ON receipts(task_id);');
+    }
   }
 
   private seedIfNeeded(): void {
@@ -713,7 +758,16 @@ class NexoraDatabase {
 
   /**
    * Project ZEUS: Authoritative, server-enforced reputation update ledger.
-   * Rejects self-reviews, missing receipts, duplicate reward keys, same-owner verifications, and replayed event IDs.
+   * All positive rewards require:
+   * - Existing task in VERIFIED or COMPLETED state (not CANCELLED/FAILED/REJECTED)
+   * - No active global emergency stop
+   * - Actual participant membership on that task
+   * - Valid existing receipt bound to that exact taskId
+   * - Authorized, active, independent reviewer (no self-review, no same-owner)
+   * - Server-derived deterministic reward identity (ignores caller-supplied rewardKey)
+   * - No event ID replay
+   *
+   * Receipt-requirement bypass flags are intentionally prohibited.
    */
   public applyReputationEvent(params: {
     eventId?: string;
@@ -725,6 +779,7 @@ class NexoraDatabase {
     evidenceRef: string;
     receiptId?: string | null;
     rewardKey?: string | null;
+    /** @deprecated Ignored for positive rewards; kept optional only for legacy penalty callers. */
     requireReceiptForPositive?: boolean;
   }): ReputationEvent {
     const agent = this.getAgentById(params.agentId);
@@ -748,26 +803,7 @@ class NexoraDatabase {
         rewardKey: null,
         timestamp: now,
       };
-      this.db
-        .prepare(
-          `INSERT INTO reputation_events (
-            id, agent_id, agent_name, previous_score, new_score, delta, event_type,
-            accepted, reason, task_id, evidence_ref, reward_key, timestamp
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, NULL, ?)`
-        )
-        .run(
-          evt.id,
-          evt.agentId,
-          evt.agentName,
-          evt.previousScore,
-          evt.newScore,
-          evt.delta,
-          evt.eventType,
-          evt.reason,
-          evt.taskId,
-          evt.evidenceRef,
-          evt.timestamp
-        );
+      this.insertReputationEventNoEmit(evt);
       this.emit('reputation_event', evt);
       return evt;
     };
@@ -784,9 +820,18 @@ class NexoraDatabase {
     }
 
     const intendedDelta = computeReputationDelta(params.eventType);
+    let derivedRewardKey: string | null = null;
 
     if (intendedDelta > 0) {
-      // Guard 2: Self-review
+      // Guard 2: Emergency stop check
+      if (this.getConfig('emergency_stop') === 'true') {
+        return recordRejection(
+          'REJECTED_MISSING_RECEIPT',
+          'Blocked positive reputation claim while Global Emergency Stop is active'
+        );
+      }
+
+      // Guard 3: Self-review
       if (params.reviewerAgentId && params.reviewerAgentId === params.agentId) {
         return recordRejection(
           'REJECTED_SELF_REVIEW',
@@ -794,47 +839,112 @@ class NexoraDatabase {
         );
       }
 
-      // Guard 3: Same-owner collusive verification
-      if (params.reviewerAgentId) {
-        const reviewer = this.getAgentById(params.reviewerAgentId);
-        if (reviewer && reviewer.ownerId === agent.ownerId) {
-          return recordRejection(
-            'REJECTED_SAME_OWNER_VERIFICATION',
-            `Blocked same-owner verification reward between ${reviewer.name} and ${agent.name} (shared owner: ${agent.ownerId})`
-          );
-        }
+      // Guard 4: Reviewer must exist, be active, properly scoped, and owner-independent
+      if (!params.reviewerAgentId) {
+        return recordRejection(
+          'REJECTED_UNAUTHORIZED_REVIEWER',
+          'Blocked positive reputation claim: missing authorized reviewerAgentId'
+        );
+      }
+      const reviewer = this.getAgentById(params.reviewerAgentId);
+      if (!reviewer || reviewer.status !== 'active') {
+        return recordRejection(
+          'REJECTED_UNAUTHORIZED_REVIEWER',
+          `Blocked positive reputation claim: reviewer "${params.reviewerAgentId}" is missing, suspended, or revoked`
+        );
+      }
+      if (reviewer.ownerId === agent.ownerId) {
+        return recordRejection(
+          'REJECTED_SAME_OWNER_VERIFICATION',
+          `Blocked same-owner verification reward between ${reviewer.name} and ${agent.name} (shared owner: ${agent.ownerId})`
+        );
       }
 
-      // Guard 4: Require valid verified task receipt for positive reputation
-      if (params.requireReceiptForPositive !== false) {
-        if (!params.receiptId) {
-          return recordRejection(
-            'REJECTED_MISSING_RECEIPT',
-            'Blocked positive reputation claim: no verified Proof of Collaboration receipt provided'
-          );
-        }
-        const receiptRow = this.db
-          .prepare('SELECT receipt_id FROM receipts WHERE receipt_id = ?')
-          .get(params.receiptId) as { receipt_id: string } | undefined;
-        if (!receiptRow) {
-          return recordRejection(
-            'REJECTED_MISSING_RECEIPT',
-            `Blocked positive reputation claim: receipt "${params.receiptId}" does not exist or was not verified`
-          );
-        }
+      // Guard 5: Receipt MUST exist (bypass flags are strictly ignored!)
+      if (!params.receiptId) {
+        return recordRejection(
+          'REJECTED_MISSING_RECEIPT',
+          'Blocked positive reputation claim: no verified Proof of Collaboration receipt provided (bypass prohibited)'
+        );
+      }
+      const receipt = this.getReceiptById(params.receiptId);
+      if (!receipt) {
+        return recordRejection(
+          'REJECTED_MISSING_RECEIPT',
+          `Blocked positive reputation claim: receipt "${params.receiptId}" does not exist or was not verified`
+        );
       }
 
-      // Guard 5: Duplicate reward claim check
-      if (params.rewardKey) {
-        const existingReward = this.db
-          .prepare('SELECT id FROM reputation_events WHERE reward_key = ?')
-          .get(params.rewardKey) as { id: string } | undefined;
-        if (existingReward) {
-          return recordRejection(
-            'REJECTED_DUPLICATE_REWARD',
-            `Blocked duplicate reward claim for key "${params.rewardKey}" (already rewarded in ${existingReward.id})`
-          );
-        }
+      // Guard 6: Task MUST exist, match receipt binding, and be VERIFIED or COMPLETED
+      if (!params.taskId) {
+        return recordRejection(
+          'REJECTED_UNRELATED_RECEIPT',
+          'Blocked positive reputation claim: missing taskId for receipt binding check'
+        );
+      }
+      if (receipt.payload.taskId !== params.taskId) {
+        return recordRejection(
+          'REJECTED_UNRELATED_RECEIPT',
+          `Blocked unrelated receipt "${params.receiptId}" (bound to task "${receipt.payload.taskId}", claimed for "${params.taskId}")`
+        );
+      }
+      const task = this.getTaskById(params.taskId);
+      if (!task || !['VERIFIED', 'COMPLETED'].includes(task.state)) {
+        return recordRejection(
+          'REJECTED_MISSING_RECEIPT',
+          `Blocked positive reputation claim: task "${params.taskId}" is missing or in non-rewardable state "${task?.state ?? 'missing'}"`
+        );
+      }
+      if (task.verification?.accepted !== true) {
+        return recordRejection(
+          'REJECTED_MISSING_RECEIPT',
+          `Blocked positive reputation claim: task "${params.taskId}" has not passed authoritative verification`
+        );
+      }
+
+      // Guard 7: Agent MUST be an actual assigned participant on this task & receipt
+      const taskParticipants = new Set(
+        [
+          task.assignedAgents.orchestratorId,
+          task.assignedAgents.researcherId,
+          task.assignedAgents.verifierId,
+        ].filter(Boolean) as string[]
+      );
+      const receiptParticipants = new Set(
+        receipt.payload.participatingAgents.map((p) => p.agentId)
+      );
+      if (!taskParticipants.has(agent.id) || !receiptParticipants.has(agent.id)) {
+        return recordRejection(
+          'REJECTED_NONPARTICIPANT',
+          `Blocked nonparticipant reward: ${agent.name} (${agent.id}) did not participate in task "${task.id}"`
+        );
+      }
+
+      // Guard 8: Reviewer authorization for this role
+      const reviewerIsAssignedVerifier = reviewer.id === task.assignedAgents.verifierId;
+      const agentIsVerifier = agent.id === task.assignedAgents.verifierId;
+      const reviewerAuthorized =
+        (agentIsVerifier && reviewer.id === task.assignedAgents.orchestratorId) ||
+        (!agentIsVerifier &&
+          reviewerIsAssignedVerifier &&
+          reviewer.scopes.includes('result.verify'));
+      if (!reviewerAuthorized) {
+        return recordRejection(
+          'REJECTED_UNAUTHORIZED_REVIEWER',
+          `Blocked unauthorized reviewer ${reviewer.name} for agent ${agent.name} on task "${task.id}"`
+        );
+      }
+
+      // Guard 9: Server-derived deterministic reward identity (NEVER trust caller-supplied rewardKey!)
+      derivedRewardKey = `${task.id}:${agent.id}:${params.eventType}`;
+      const existingReward = this.db
+        .prepare('SELECT id FROM reputation_events WHERE reward_key = ?')
+        .get(derivedRewardKey) as { id: string } | undefined;
+      if (existingReward) {
+        return recordRejection(
+          'REJECTED_DUPLICATE_REWARD',
+          `Blocked duplicate reward for server-derived key "${derivedRewardKey}" (already rewarded in ${existingReward.id})`
+        );
       }
     }
 
@@ -854,16 +964,24 @@ class NexoraDatabase {
       reason: params.reason,
       taskId: params.taskId,
       evidenceRef: params.evidenceRef,
-      rewardKey: params.rewardKey ?? null,
+      rewardKey: derivedRewardKey,
       timestamp: now,
     };
 
+    this.insertReputationEventNoEmit(evt);
+    this.applyAgentDeltaNoEmit(agent.id, newScore, params.eventType);
+    this.emit('reputation_event', evt);
+    this.emit('agent_updated', this.getAgentById(agent.id));
+    return evt;
+  }
+
+  public insertReputationEventNoEmit(evt: ReputationEvent): void {
     this.db
       .prepare(
         `INSERT INTO reputation_events (
           id, agent_id, agent_name, previous_score, new_score, delta, event_type,
           accepted, reason, task_id, evidence_ref, reward_key, timestamp
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)`
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         evt.id,
@@ -873,17 +991,23 @@ class NexoraDatabase {
         evt.newScore,
         evt.delta,
         evt.eventType,
+        evt.accepted ? 1 : 0,
         evt.reason,
         evt.taskId,
         evt.evidenceRef,
         evt.rewardKey,
         evt.timestamp
       );
+  }
 
-    // Update authoritative agent score and counters
-    const verifiedInc = params.eventType === 'VERIFIED_TASK_REWARD' ? 1 : 0;
-    const rejectedInc = params.eventType === 'REJECTED_WORK_PENALTY' ? 1 : 0;
-    const secInc = params.eventType === 'SECURITY_VIOLATION_PENALTY' ? 1 : 0;
+  public applyAgentDeltaNoEmit(
+    agentId: string,
+    newScore: number,
+    eventType: ReputationEventType
+  ): void {
+    const verifiedInc = eventType === 'VERIFIED_TASK_REWARD' ? 1 : 0;
+    const rejectedInc = eventType === 'REJECTED_WORK_PENALTY' ? 1 : 0;
+    const secInc = eventType === 'SECURITY_VIOLATION_PENALTY' ? 1 : 0;
 
     this.db
       .prepare(
@@ -894,11 +1018,7 @@ class NexoraDatabase {
              security_incident_count = security_incident_count + ?
          WHERE id = ?`
       )
-      .run(newScore, verifiedInc, rejectedInc, secInc, agent.id);
-
-    this.emit('reputation_event', evt);
-    this.emit('agent_updated', this.getAgentById(agent.id));
-    return evt;
+      .run(newScore, verifiedInc, rejectedInc, secInc, agentId);
   }
 
   public listReputationEvents(agentId?: string, limit = 100): ReputationEvent[] {
@@ -929,7 +1049,7 @@ class NexoraDatabase {
     }));
   }
 
-  public saveTask(task: TaskRecord): void {
+  public saveTaskNoEmit(task: TaskRecord): void {
     this.db
       .prepare(
         `INSERT INTO tasks (id, title, state, record_json, created_at, updated_at)
@@ -940,6 +1060,10 @@ class NexoraDatabase {
            updated_at = excluded.updated_at`
       )
       .run(task.id, task.title, task.state, JSON.stringify(task), task.createdAt, task.updatedAt);
+  }
+
+  public saveTask(task: TaskRecord): void {
+    this.saveTaskNoEmit(task);
     this.emit('task_updated', task);
   }
 
@@ -957,10 +1081,10 @@ class NexoraDatabase {
     return rows.map((r) => JSON.parse(r.record_json) as TaskRecord);
   }
 
-  public saveReceipt(receipt: ProofOfCollaborationReceipt): void {
+  public saveReceiptNoEmit(receipt: ProofOfCollaborationReceipt): void {
     this.db
       .prepare(
-        `INSERT OR REPLACE INTO receipts (receipt_id, task_id, receipt_json, issued_at)
+        `INSERT INTO receipts (receipt_id, task_id, receipt_json, issued_at)
          VALUES (?, ?, ?, ?)`
       )
       .run(
@@ -969,6 +1093,10 @@ class NexoraDatabase {
         JSON.stringify(receipt),
         receipt.payload.issuedAt
       );
+  }
+
+  public saveReceipt(receipt: ProofOfCollaborationReceipt): void {
+    this.saveReceiptNoEmit(receipt);
     this.emit('receipt_issued', receipt);
   }
 
@@ -1020,7 +1148,7 @@ class NexoraDatabase {
     return result;
   }
 
-  public logAudit(input: {
+  public logAuditNoEmit(input: {
     category: AuditEvent['category'];
     severity: AuditEvent['severity'];
     actor: string;
@@ -1050,6 +1178,17 @@ class NexoraDatabase {
         JSON.stringify(event.details),
         event.timestamp
       );
+    return event;
+  }
+
+  public logAudit(input: {
+    category: AuditEvent['category'];
+    severity: AuditEvent['severity'];
+    actor: string;
+    summary: string;
+    details: Record<string, unknown>;
+  }): AuditEvent {
+    const event = this.logAuditNoEmit(input);
     this.emit('audit_event', event);
     return event;
   }

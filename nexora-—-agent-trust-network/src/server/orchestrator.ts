@@ -1,7 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import {
   assertValidTaskTransition,
-  canonicalJson,
   discoverCollaborators,
   evaluateSuppliers,
   formatINRFromPaise,
@@ -12,7 +11,6 @@ import type {
   ModelExecutionMeta,
   PermissionScope,
   ProcurementRequirements,
-  ProofReceiptPayload,
   ProviderFailureCategory,
   SignedEnvelope,
   SupplierQuotation,
@@ -21,12 +19,11 @@ import type {
 } from '../shared/types';
 import {
   createSignedEnvelope,
-  sha256Hex,
   signBytes,
-  signProofReceipt,
   verifySignedEnvelope,
 } from './crypto';
 import { createContributionHash, nexoraDb } from './db';
+import { finalizeVerifiedTask } from './finalization';
 import {
   analysisOutputSchema,
   createLiveGeminiProvider,
@@ -843,137 +840,22 @@ async function executeTaskPipeline(
       return;
     }
 
-    transitionTask(task, 'VERIFIED', `Verified by independent auditor ${verifierAgent.name}`);
-
-    // 9. Issue cryptographically signed Proof of Collaboration Receipt (Project OMEGA)
-    const trustAnchor = nexoraDb.getTrustAnchor();
-    const receiptId = `rcpt_${randomUUID().slice(0, 12)}`;
-    const taskInputHash = sha256Hex(
-      canonicalJson({ requirements: task.requirements, suppliers: task.supplierSnapshot })
-    );
-    const finalResultHash = sha256Hex(
-      canonicalJson({
-        recommendedSupplierId: task.recommendedSupplierId,
-        calculations: task.calculations,
-        verdict: authVerification.verdict,
-      })
-    );
-    const participants = [logosAgent, researcher, verifierAgent];
-    const receiptPayload: ProofReceiptPayload = {
-      protocolVersion: 'nexora.omega.receipt.v1',
-      receiptId,
+    // 9. Single atomic SQLite finalization: reputation + final signed receipt + COMPLETED state
+    const finalized = finalizeVerifiedTask({
       taskId: task.id,
-      taskTitle: task.title,
-      taskInputHash,
-      participatingAgents: participants.map((a, idx) => ({
-        agentId: a.id,
-        name: a.name,
-        ownerId: a.ownerId,
-        role: idx === 0 ? 'orchestrator' : idx === 1 ? 'researcher' : 'verifier',
-        keyFingerprint: a.keyFingerprint,
-        publicKeyPem: a.publicKeyPem,
-      })),
-      contributions: task.contributions.map((c) => ({
-        id: c.id,
-        stage: c.stage,
-        agentId: c.agentId,
-        contentHash: c.contentHash,
-        signature: c.signature,
-      })),
-      evidenceHashes: task.supplierSnapshot.map((s) => ({
-        documentRef: s.documentRef,
-        sha256: sha256Hex(s.rawDocumentText),
-      })),
-      verificationOutcome: {
-        accepted: true,
-        verifierAgentId: verifierAgent.id,
-        checksPassed: authVerification.invariants.filter((i) => i.passed).length,
-        checksTotal: authVerification.invariants.length,
-        summary: authVerification.verdict.summary,
-      },
-      finalResultHash,
-      recommendedSupplierId: task.recommendedSupplierId,
-      recommendedGrandTotalPaise: authVerification.expectedGrandTotalPaise,
-      reputationEventRefs: [],
-      issuedAt: new Date().toISOString(),
-      trustAnchorFingerprint: trustAnchor.fingerprint,
-    };
-
-    const initialReceipt = signProofReceipt(
-      receiptPayload,
-      trustAnchor.privateKeyPem,
-      trustAnchor.publicKeyPem
-    );
-    nexoraDb.saveReceipt(initialReceipt);
-
-    // 10. Apply evidence-based positive reputation (+5) with independent receipt checks
-    const repRefs: string[] = [];
-    const rLogos = nexoraDb.applyReputationEvent({
-      agentId: logosAgent.id,
-      reviewerAgentId: verifierAgent.id,
-      eventType: 'VERIFIED_TASK_REWARD',
-      reason: `Verified recommendation for ${task.title}`,
-      taskId: task.id,
-      evidenceRef: verifierArtifact.contentHash,
-      receiptId,
-      rewardKey: `${task.id}:${logosAgent.id}`,
+      verdict: authVerification.verdict,
+      expectedGrandTotalPaise: authVerification.expectedGrandTotalPaise,
+      orchestratorAgent: logosAgent,
+      researcherAgent: researcher,
+      verifierAgent,
+      verifierArtifact,
+      researcherArtifact,
     });
-    if (rLogos.accepted) repRefs.push(rLogos.id);
-
-    const rResearcher = nexoraDb.applyReputationEvent({
-      agentId: researcher.id,
-      reviewerAgentId: verifierAgent.id,
-      eventType: 'VERIFIED_TASK_REWARD',
-      reason: `Verified evidence extraction for ${task.title}`,
-      taskId: task.id,
-      evidenceRef: researcherArtifact.contentHash,
-      receiptId,
-      rewardKey: `${task.id}:${researcher.id}`,
-    });
-    if (rResearcher.accepted) repRefs.push(rResearcher.id);
-
-    const rVerifier = nexoraDb.applyReputationEvent({
-      agentId: verifierAgent.id,
-      reviewerAgentId: logosAgent.id,
-      eventType: 'VERIFIED_TASK_REWARD',
-      reason: `Completed independent audit for ${task.title}`,
-      taskId: task.id,
-      evidenceRef: verifierArtifact.contentHash,
-      receiptId,
-      rewardKey: `${task.id}:${verifierAgent.id}`,
-    });
-    if (rVerifier.accepted) repRefs.push(rVerifier.id);
-
-    receiptPayload.reputationEventRefs = repRefs;
-    const finalReceipt = signProofReceipt(
-      receiptPayload,
-      trustAnchor.privateKeyPem,
-      trustAnchor.publicKeyPem
-    );
-    nexoraDb.saveReceipt(finalReceipt);
-
-    task.receiptId = receiptId;
-    task.completedAt = new Date().toISOString();
+    task.receiptId = finalized.receipt.payload.receiptId;
+    task.completedAt = finalized.task.completedAt;
+    task.state = finalized.task.state;
     meta.totalDurationMs = Date.now() - pipelineStartMs;
     task.executionMeta = meta;
-    transitionTask(
-      task,
-      'COMPLETED',
-      `Collaboration verified; Proof of Collaboration receipt ${receiptId} signed`
-    );
-
-    nexoraDb.logAudit({
-      category: 'receipt',
-      severity: 'info',
-      actor: 'NEXORA-OMEGA',
-      summary: `Signed Proof of Collaboration receipt ${receiptId} for task ${task.id}`,
-      details: {
-        receiptId,
-        recommendedSupplierId: task.recommendedSupplierId,
-        reputationEvents: repRefs,
-        executionMode: task.executionMode,
-      },
-    });
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     const category: ProviderFailureCategory =

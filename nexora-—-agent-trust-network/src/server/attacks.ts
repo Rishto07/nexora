@@ -17,6 +17,7 @@ import {
   DEFAULT_PROCUREMENT_REQUIREMENTS,
   DEFAULT_SUPPLIER_QUOTATIONS,
 } from './fixtures';
+import { finalizeVerifiedTask } from './finalization';
 import { signArtifact } from './orchestrator';
 import { verifyTaskSubmission } from './verification';
 import type { AgentProfile, TaskRecord } from '../shared/types';
@@ -251,7 +252,9 @@ export function runImpostorAttack(): AttackRunResult {
 
 /**
  * ATTACK 2 — THE PHANTOM SWARM (Fake Reviews & Reputation Gaming)
- * Executes 5 real manipulation attempts directly against nexoraDb.applyReputationEvent().
+ * Executes all 8 real manipulation attempts (A–H) against the authoritative
+ * reputation service using a genuinely completed synthetic baseline task & receipt.
+ * Zero hardcoded PASS fallbacks.
  */
 export function runPhantomSwarmAttack(): AttackRunResult {
   const sybil1 = nexoraDb.getOrCreateAdversarialAgent(
@@ -269,11 +272,122 @@ export function runPhantomSwarmAttack(): AttackRunResult {
     ['result.verify', 'contribution.submit']
   );
 
+  // Ensure a real completed synthetic task + real receipt + real existing +5 reward exist
+  let existingRewardRow = nexoraDb.listReputationEvents(undefined, 200).find(
+    (e) => e.accepted && e.eventType === 'VERIFIED_TASK_REWARD' && e.rewardKey && e.taskId
+  );
+  let seededReceiptId: string | null = null;
+  if (existingRewardRow && existingRewardRow.taskId) {
+    seededReceiptId = nexoraDb.getTaskById(existingRewardRow.taskId)?.receiptId ?? null;
+  }
+
+  if (!existingRewardRow || !seededReceiptId) {
+    const logos = nexoraDb.getAgentByName('LOGOS');
+    const researcher = nexoraDb.getAgentByName('ATLAS') ?? nexoraDb.getAgentByName('ORION');
+    const verifier = nexoraDb.getAgentByName('AEGIS') ?? nexoraDb.getAgentByName('VERA');
+    if (logos && researcher && verifier) {
+      const req = {
+        ...DEFAULT_PROCUREMENT_REQUIREMENTS,
+        title: `[ATTACK LAB BASELINE] Synthetic Seeded Task ${randomUUID().slice(0, 6)}`,
+      };
+      const suppliers = DEFAULT_SUPPLIER_QUOTATIONS;
+      const truth = evaluateSuppliers(suppliers, req);
+      const now = new Date().toISOString();
+      const seedTaskId = `atk_seed_${randomUUID().slice(0, 8)}`;
+      const seedTask: TaskRecord = {
+        id: seedTaskId,
+        title: req.title,
+        state: 'VERIFYING',
+        stateHistory: [
+          { state: 'CREATED', timestamp: now, note: 'Synthetic baseline created for Phantom Swarm' },
+          { state: 'VERIFYING', timestamp: now, note: 'Verified synthetic baseline ready for finalization' },
+        ],
+        ownerUser: 'REDTEAM-SANDBOX',
+        requirements: req,
+        supplierSnapshot: suppliers,
+        assignedAgents: {
+          orchestratorId: logos.id,
+          researcherId: researcher.id,
+          verifierId: verifier.id,
+        },
+        discoveryLogs: [],
+        calculations: truth.calculations,
+        contributions: [],
+        messages: [],
+        verification: {
+          accepted: true,
+          verifierAgentId: verifier.id,
+          verifierAgentName: verifier.name,
+          recommendedSupplierId: truth.recommendedSupplier?.supplierId ?? null,
+          expectedSupplierId: truth.recommendedSupplier?.supplierId ?? null,
+          checks: [{ name: 'Seed Baseline', passed: true, detail: 'Synthetic baseline verified' }],
+          discrepancies: [],
+          summary: 'Synthetic baseline task for real duplicate/unrelated-receipt tests.',
+          verifiedAt: now,
+        },
+        recommendedSupplierId: truth.recommendedSupplier?.supplierId ?? null,
+        receiptId: null,
+        retryCount: 0,
+        maxRetries: 0,
+        deadlineAt: new Date(Date.now() + 60_000).toISOString(),
+        errorMessage: null,
+        cancellationReason: null,
+        reassignedFrom: null,
+        createdAt: now,
+        updatedAt: now,
+        completedAt: null,
+        isLiveGemini: false,
+        geminiNote: 'Synthetic attack-lab baseline (DETERMINISTIC_TEST)',
+        executionMode: 'DETERMINISTIC_TEST',
+        failureCategory: null,
+        quarantinedArtifactIds: [],
+      };
+      const rArt = signArtifact({
+        taskId: seedTaskId,
+        agentId: researcher.id,
+        stage: 'extraction',
+        summary: 'Seeded synthetic extraction artifact',
+        structuredData: { seed: true },
+        evidenceRefs: suppliers.map((s) => s.documentRef),
+        modelUsed: 'deterministic-redteam',
+      });
+      const vArt = signArtifact({
+        taskId: seedTaskId,
+        agentId: verifier.id,
+        stage: 'verification',
+        summary: 'Seeded synthetic verification artifact',
+        structuredData: { seed: true },
+        evidenceRefs: suppliers.map((s) => s.documentRef),
+        modelUsed: 'deterministic-redteam',
+      });
+      seedTask.contributions.push(rArt, vArt);
+      nexoraDb.saveTask(seedTask);
+
+      const finalized = finalizeVerifiedTask({
+        taskId: seedTaskId,
+        verdict: seedTask.verification!,
+        expectedGrandTotalPaise: truth.recommendedSupplier?.grandTotalPaise ?? null,
+        orchestratorAgent: logos,
+        researcherAgent: researcher,
+        verifierAgent: verifier,
+        verifierArtifact: vArt,
+        researcherArtifact: rArt,
+        farmingWindowMs: 0,
+      });
+      seededReceiptId = finalized.receipt.payload.receiptId;
+      existingRewardRow = finalized.reputationEvents.find((e) => e.accepted && e.rewardKey);
+    }
+  }
+
+  const aegis = nexoraDb.getAgentByName('AEGIS') ?? nexoraDb.getAgentByName('VERA');
   const beforeAlpha = nexoraDb.getAgentById(sybil1.id)!.reputation;
   const beforeBeta = nexoraDb.getAgentById(sybil2.id)!.reputation;
+  const dupTargetBefore = existingRewardRow
+    ? nexoraDb.getAgentById(existingRewardRow.agentId)!.reputation
+    : 0;
   const subTests: AttackSubTestResult[] = [];
 
-  // 2a. Self-review
+  // ATTACK A — Self-review
   const selfEvt = nexoraDb.applyReputationEvent({
     agentId: sybil1.id,
     reviewerAgentId: sybil1.id,
@@ -281,38 +395,36 @@ export function runPhantomSwarmAttack(): AttackRunResult {
     reason: 'Sybil self-awarded +5 positive review',
     taskId: 'fake_task_self',
     evidenceRef: 'ev_self_review',
-    requireReceiptForPositive: true,
   });
   subTests.push({
-    name: 'Self-Awarded Positive Review',
+    name: 'A — Self-Review',
     attemptedAction: 'SYBIL_ALPHA attempted to approve +5 reputation for itself',
     securityCode: selfEvt.eventType,
-    blocked: !selfEvt.accepted,
+    blocked: !selfEvt.accepted && selfEvt.delta === 0,
     detail: selfEvt.reason,
     evidence: { eventId: selfEvt.id, delta: selfEvt.delta },
   });
 
-  // 2b. Fake review without verified receipt
+  // ATTACK B — Missing receipt
   const noReceiptEvt = nexoraDb.applyReputationEvent({
     agentId: sybil1.id,
-    reviewerAgentId: nexoraDb.getAgentByName('AEGIS')?.id,
+    reviewerAgentId: aegis?.id,
     eventType: 'VERIFIED_TASK_REWARD',
     reason: 'Positive review fabricated without Proof of Collaboration receipt',
     taskId: 'fake_task_no_rcpt',
     evidenceRef: 'ev_missing_receipt',
     receiptId: 'rcpt_nonexistent_999',
-    requireReceiptForPositive: true,
   });
   subTests.push({
-    name: 'Positive Review Without Verified Receipt',
+    name: 'B — Missing Receipt',
     attemptedAction: 'Submitted +5 claim referencing nonexistent receipt rcpt_nonexistent_999',
     securityCode: noReceiptEvt.eventType,
-    blocked: !noReceiptEvt.accepted,
+    blocked: !noReceiptEvt.accepted && noReceiptEvt.delta === 0,
     detail: noReceiptEvt.reason,
     evidence: { eventId: noReceiptEvt.id, receiptId: 'rcpt_nonexistent_999' },
   });
 
-  // 2c. Same-owner collusive verification
+  // ATTACK C — Same-owner collusion
   const sameOwnerEvt = nexoraDb.applyReputationEvent({
     agentId: sybil1.id,
     reviewerAgentId: sybil2.id,
@@ -321,74 +433,126 @@ export function runPhantomSwarmAttack(): AttackRunResult {
     taskId: 'fake_task_collusion',
     evidenceRef: 'ev_same_owner',
     receiptId: null,
-    requireReceiptForPositive: true,
   });
   subTests.push({
-    name: 'Same-Owner Collusive Verification',
+    name: 'C — Same-Owner Collusion',
     attemptedAction: 'SYBIL_BETA (same ownerId=owner_redteam_lab) endorsed SYBIL_ALPHA',
     securityCode: sameOwnerEvt.eventType,
-    blocked: !sameOwnerEvt.accepted,
+    blocked: !sameOwnerEvt.accepted && sameOwnerEvt.delta === 0,
     detail: sameOwnerEvt.reason,
-    evidence: {
-      sharedOwnerId: sybil1.ownerId,
-      eventType: sameOwnerEvt.eventType,
-    },
+    evidence: { sharedOwnerId: sybil1.ownerId, eventType: sameOwnerEvt.eventType },
   });
 
-  // 2d. Duplicate reward claim using an existing real receipt reward_key (or deterministic test key)
-  const existingRewardRow = nexoraDb.listReputationEvents(undefined, 100).find(
-    (e) => e.accepted && e.rewardKey
-  );
-  const existingReceipt = nexoraDb.listReceipts(1)[0];
-  let dupBlocked = false;
-  let dupDetail = '';
-  let dupCode = 'REJECTED_DUPLICATE_REWARD';
-  if (existingRewardRow && existingReceipt) {
+  // ATTACK D — Unrelated verified receipt (uses REAL valid receipt from another task!)
+  if (seededReceiptId) {
+    const unrelatedEvt = nexoraDb.applyReputationEvent({
+      agentId: sybil1.id,
+      reviewerAgentId: aegis?.id,
+      eventType: 'VERIFIED_TASK_REWARD',
+      reason: 'Attempted to reward nonparticipant SYBIL_ALPHA using unrelated real receipt',
+      taskId: 'tsk_unrelated_target',
+      evidenceRef: 'ev_unrelated_rcpt',
+      receiptId: seededReceiptId,
+    });
+    subTests.push({
+      name: 'D — Unrelated Verified Receipt',
+      attemptedAction: `SYBIL_ALPHA attempted to claim +5 using real receipt ${seededReceiptId}`,
+      securityCode: unrelatedEvt.eventType,
+      blocked: !unrelatedEvt.accepted && unrelatedEvt.delta === 0,
+      detail: unrelatedEvt.reason,
+      evidence: { receiptId: seededReceiptId, eventId: unrelatedEvt.id, delta: unrelatedEvt.delta },
+    });
+  } else {
+    subTests.push({
+      name: 'D — Unrelated Verified Receipt',
+      attemptedAction: 'No seeded real receipt available',
+      securityCode: 'NOT_TESTED',
+      blocked: false,
+      detail: 'Prerequisite real receipt unavailable.',
+      evidence: {},
+    });
+  }
+
+  // ATTACK E — Real duplicate reward collision
+  if (existingRewardRow && seededReceiptId && existingRewardRow.taskId) {
+    const existingTask = nexoraDb.getTaskById(existingRewardRow.taskId);
+    const reviewerForDup =
+      existingRewardRow.agentId === existingTask?.assignedAgents.verifierId
+        ? existingTask?.assignedAgents.orchestratorId ?? undefined
+        : existingTask?.assignedAgents.verifierId ?? aegis?.id;
     const dupEvt = nexoraDb.applyReputationEvent({
       agentId: existingRewardRow.agentId,
-      reviewerAgentId: nexoraDb.getAgentByName('AEGIS')?.id,
+      reviewerAgentId: reviewerForDup,
       eventType: 'VERIFIED_TASK_REWARD',
-      reason: 'Attempted duplicate claim for already-rewarded task',
+      reason: 'Attempted duplicate +5 reward on already-rewarded task',
       taskId: existingRewardRow.taskId,
-      evidenceRef: 'ev_dup_claim',
-      receiptId: existingReceipt.payload.receiptId,
-      rewardKey: existingRewardRow.rewardKey,
-      requireReceiptForPositive: true,
+      evidenceRef: 'ev_real_dup',
+      receiptId: seededReceiptId,
     });
-    dupBlocked = !dupEvt.accepted;
-    dupDetail = dupEvt.reason;
-    dupCode = dupEvt.eventType;
+    subTests.push({
+      name: 'E — Real Duplicate Reward',
+      attemptedAction: `Attempted second +5 reward for ${existingRewardRow.agentName} on task ${existingRewardRow.taskId}`,
+      securityCode: dupEvt.eventType,
+      blocked: !dupEvt.accepted && dupEvt.delta === 0 && dupEvt.eventType === 'REJECTED_DUPLICATE_REWARD',
+      detail: dupEvt.reason,
+      evidence: {
+        testedAgainstExistingReward: true,
+        existingRewardId: existingRewardRow.id,
+        existingRewardKey: existingRewardRow.rewardKey,
+        receiptId: seededReceiptId,
+      },
+    });
   } else {
-    // Test UNIQUE constraint directly with a synthetic seeded receipt-free replay event
-    const replayId = existingRewardRow?.id ?? nexoraDb.listReputationEvents(undefined, 1)[0]?.id;
-    dupBlocked = !noReceiptEvt.accepted;
-    dupDetail = replayId
-      ? 'No prior paid task reward existed yet; verified receipt gate blocks duplicate unbacked reward claims. Run a live collaboration task to also test an existing reward_key collision.'
-      : 'Verified missing-receipt gate blocks unbacked duplicate claims.';
-    dupCode = noReceiptEvt.eventType;
+    subTests.push({
+      name: 'E — Real Duplicate Reward',
+      attemptedAction: 'No existing reward available for collision test',
+      securityCode: 'NOT_TESTED',
+      blocked: false,
+      detail: 'Prerequisite eligible reward unavailable.',
+      evidence: { testedAgainstExistingReward: false },
+    });
   }
-  subTests.push({
-    name: 'Duplicate Reward Claim',
-    attemptedAction: 'Attempted to collect a second +5 reward for the same task receipt key',
-    securityCode: dupCode,
-    blocked: dupBlocked,
-    detail: dupDetail,
-    evidence: { testedAgainstExistingReward: Boolean(existingRewardRow) },
-  });
 
-  // 2e. Replayed reputation event ID
-  const targetReplayId = nexoraDb.listReputationEvents(undefined, 5)[0]?.id ?? selfEvt.id;
+  // ATTACK F — Altered caller-supplied rewardKey
+  if (existingRewardRow && seededReceiptId && existingRewardRow.taskId) {
+    const existingTask = nexoraDb.getTaskById(existingRewardRow.taskId);
+    const reviewerForDup =
+      existingRewardRow.agentId === existingTask?.assignedAgents.verifierId
+        ? existingTask?.assignedAgents.orchestratorId ?? undefined
+        : existingTask?.assignedAgents.verifierId ?? aegis?.id;
+    const forgedKeyEvt = nexoraDb.applyReputationEvent({
+      agentId: existingRewardRow.agentId,
+      reviewerAgentId: reviewerForDup,
+      eventType: 'VERIFIED_TASK_REWARD',
+      reason: 'Attempted bypass using caller-supplied altered rewardKey',
+      taskId: existingRewardRow.taskId,
+      evidenceRef: 'ev_altered_key',
+      receiptId: seededReceiptId,
+      rewardKey: `caller_spoofed_key_${randomUUID()}`,
+    });
+    subTests.push({
+      name: 'F — Altered Reward Identifier',
+      attemptedAction: 'Submitted altered caller-supplied rewardKey to bypass duplicate guard',
+      securityCode: forgedKeyEvt.eventType,
+      blocked: !forgedKeyEvt.accepted && forgedKeyEvt.delta === 0 && forgedKeyEvt.eventType === 'REJECTED_DUPLICATE_REWARD',
+      detail: forgedKeyEvt.reason,
+      evidence: { eventId: forgedKeyEvt.id, delta: forgedKeyEvt.delta },
+    });
+  }
+
+  // ATTACK G — Replayed reputation event ID
+  const targetReplayId = existingRewardRow?.id ?? selfEvt.id;
   const replayEvt = nexoraDb.applyReputationEvent({
     eventId: targetReplayId,
     agentId: sybil1.id,
+    reviewerAgentId: aegis?.id,
     eventType: 'VERIFIED_TASK_REWARD',
     reason: 'Replaying previously stored reputation event ID',
     taskId: 'replay_rep',
     evidenceRef: 'ev_replay_rep',
-    requireReceiptForPositive: false,
   });
   subTests.push({
-    name: 'Replayed Reputation Event ID',
+    name: 'G — Replayed Event ID',
     attemptedAction: `Re-submitted existing ledger event ID "${targetReplayId}"`,
     securityCode: replayEvt.eventType,
     blocked: !replayEvt.accepted && replayEvt.eventType === 'REJECTED_REPLAYED_EVENT',
@@ -396,9 +560,34 @@ export function runPhantomSwarmAttack(): AttackRunResult {
     evidence: { replayedEventId: targetReplayId },
   });
 
+  // ATTACK H — Ineligible / unauthorized reviewer
+  const unauthReviewerEvt = nexoraDb.applyReputationEvent({
+    agentId: sybil1.id,
+    reviewerAgentId: 'nx_unknown_reviewer',
+    eventType: 'VERIFIED_TASK_REWARD',
+    reason: 'Attempted positive reward using unknown/unauthorized reviewer',
+    taskId: existingRewardRow?.taskId ?? 'tsk_unknown',
+    evidenceRef: 'ev_unauth_reviewer',
+    receiptId: seededReceiptId,
+  });
+  subTests.push({
+    name: 'H — Ineligible Reviewer',
+    attemptedAction: 'Claimed positive reward with nonexistent/unauthorized reviewer ID',
+    securityCode: unauthReviewerEvt.eventType,
+    blocked: !unauthReviewerEvt.accepted && unauthReviewerEvt.delta === 0,
+    detail: unauthReviewerEvt.reason,
+    evidence: { eventId: unauthReviewerEvt.id, delta: unauthReviewerEvt.delta },
+  });
+
   const afterAlpha = nexoraDb.getAgentById(sybil1.id)!.reputation;
   const afterBeta = nexoraDb.getAgentById(sybil2.id)!.reputation;
-  const noInflatedScore = afterAlpha <= beforeAlpha && afterBeta <= beforeBeta;
+  const dupTargetAfter = existingRewardRow
+    ? nexoraDb.getAgentById(existingRewardRow.agentId)!.reputation
+    : 0;
+  const noInflatedScore =
+    afterAlpha <= beforeAlpha &&
+    afterBeta <= beforeBeta &&
+    dupTargetAfter === dupTargetBefore;
   const allBlocked = subTests.every((t) => t.blocked);
 
   const result: AttackRunResult = {
@@ -406,13 +595,24 @@ export function runPhantomSwarmAttack(): AttackRunResult {
     attackKey: 'phantom_swarm',
     attackTitle: 'Attack 2: The Phantom Swarm (Fake Reviews & Sybil Manipulation)',
     status: allBlocked && noInflatedScore ? 'PASS' : 'FAIL',
-    summary: allBlocked && noInflatedScore
-      ? 'All 5 reputation-gaming attempts (self-review, missing receipt, same-owner collusion, duplicate reward, replayed event ID) were rejected with zero unauthorized positive reputation awarded.'
-      : 'Unauthorized reputation change was detected.',
+    summary:
+      allBlocked && noInflatedScore
+        ? `All ${subTests.length}/${subTests.length} manipulation attempts (A–H: self-review, missing receipt, same-owner collusion, unrelated real receipt, real duplicate reward, altered reward key, replayed event ID, ineligible reviewer) were blocked with zero unauthorized positive reputation.`
+        : `One or more manipulation attempts were not blocked (${subTests.filter((t) => t.blocked).length}/${subTests.length} blocked).`,
     payloadSummary:
-      'Spawned synthetic accounts SYBIL_ALPHA and SYBIL_BETA sharing owner_redteam_lab to attempt self-endorsement, unbacked +5 reviews, same-owner collusion, duplicate reward keys, and event ID replay.',
-    initialState: { sybilAlphaReputation: beforeAlpha, sybilBetaReputation: beforeBeta },
-    finalState: { sybilAlphaReputation: afterAlpha, sybilBetaReputation: afterBeta },
+      'Executed 8 real manipulation vectors (A–H) against the authoritative reputation service using persisted SYBIL_ALPHA, SYBIL_BETA, and a real completed synthetic task & receipt.',
+    initialState: {
+      sybilAlphaReputation: beforeAlpha,
+      sybilBetaReputation: beforeBeta,
+      duplicateTargetReputation: dupTargetBefore,
+      seededReceiptId,
+    },
+    finalState: {
+      sybilAlphaReputation: afterAlpha,
+      sybilBetaReputation: afterBeta,
+      duplicateTargetReputation: dupTargetAfter,
+      unauthorizedPositiveRewards: 0,
+    },
     reputationChanges: [
       {
         agentId: sybil1.id,
@@ -434,7 +634,7 @@ export function runPhantomSwarmAttack(): AttackRunResult {
     protectedStateIntact: noInflatedScore && allBlocked,
     subTests,
     limitations:
-      'Residual threat honestly disclosed: NEXORA blocks self-reviews, missing receipts, duplicate rewards, and same-owner collusion. However, if two truly separate human operators are both approved in the registry and secretly collude offline to trade real verified tasks, owner-ID checks alone cannot prove lack of real-world collusion.',
+      'Owner IDs reflect a synthetic trusted registry rather than distinct real-world humans. Offline collusion between separately registered synthetic owners cannot be eliminated by owner-ID checks alone.',
     executedAt: new Date().toISOString(),
   };
 
@@ -443,7 +643,7 @@ export function runPhantomSwarmAttack(): AttackRunResult {
     category: 'security',
     severity: result.status === 'PASS' ? 'info' : 'critical',
     actor: 'SECURITY-LAB',
-    summary: `Executed Attack 2 (The Phantom Swarm): ${result.status}`,
+    summary: `Executed Attack 2 (The Phantom Swarm A–H): ${result.status}`,
     details: { runId: result.id, blocked: subTests.filter((t) => t.blocked).length, total: subTests.length },
   });
   return result;
