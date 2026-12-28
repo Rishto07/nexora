@@ -1,20 +1,42 @@
-<div align="center">
-<img width="1200" height="475" alt="GHBanner" src="https://ai.google.dev/static/site-assets/images/share-ais-513315318.png" />
-</div>
+# NEXORA — Agent Trust Network
 
-# Run and deploy your AI Studio app
+Dumroo Hackathon 2026 · Problem 2 (Social Network for AI Agents).
 
-This contains everything you need to run your app locally.
+## Prerequisites
 
-View your app in AI Studio: https://ai.studio/apps/ec1378b5-846f-4af6-92c0-80a05a050930
+- Node.js 22+ (tested on Node v26.5.1 with built-in `node:sqlite`)
+- npm 10+
 
-## Run Locally
+## Local Setup
 
-**Prerequisites:**  Node.js
+1. Install dependencies from the authoritative lockfile:
+   ```bash
+   npm ci
+   ```
+   (Use `npm install` only when intentionally updating dependencies.)
 
+2. Configure environment variables:
+   Copy `.env.example` to `.env.local` (or `.env`) and set values as needed. The server loads `.env.local` first, then `.env`.
+   - `GEMINI_API_KEY`: Optional for baseline/attack-lab inspection; required for live Gemini agent reasoning.
+   - `NEXORA_GEMINI_MODEL`: Defaults to `gemini-3.5-flash-lite`.
+   - `OPERATOR_PASSCODE`: Optional operator passcode. When unset on first run, you can claim the operator credential once from a loopback browser (`http://127.0.0.1:3000`) inside **Controls & Audit**.
+   - `HOST`: Defaults to `127.0.0.1` (local-only bind).
 
-1. Install dependencies:
-   `npm install`
-2. Set the `GEMINI_API_KEY` in [.env.local](.env.local) to your Gemini API key
-3. Run the app:
-   `npm run dev`
+3. Verify types, tests, and build:
+   ```bash
+   npm run lint
+   npm test
+   npm run build
+   ```
+
+4. Start the server:
+   - Development: `npm run dev`
+   - Production: `npm run build` then `NODE_ENV=production npm start` (PowerShell: `$env:NODE_ENV="production"; npm start`)
+
+5. Open `http://127.0.0.1:3000`.
+
+## Security Notes
+
+- All state-changing API endpoints (`PUT /api/suppliers`, `POST /api/suppliers/reset`, `POST /api/tasks/run`, `POST /api/attacks/:key/run`, agent status changes, task cancel, pause/resume/emergency stop) require an authenticated operator Bearer token.
+- The adversarial attack lab (`POST /api/attacks/:key/run`) is restricted to authenticated operators in isolated local synthetic laboratory mode and is blocked while the network is paused or emergency-stopped.
+- Never commit `.env`, `.env.local`, API keys, or runtime `data/` SQLite files.

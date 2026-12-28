@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { randomBytes, randomUUID, scryptSync, timingSafeEqual } from 'node:crypto';
+import { randomBytes, randomUUID, scrypt, timingSafeEqual } from 'node:crypto';
+import { promisify } from 'node:util';
 import { DatabaseSync } from 'node:sqlite';
 import {
   clampReputation,
@@ -27,7 +28,80 @@ import type {
 import { generateEd25519Identity, sha256Hex } from './crypto';
 import { DEFAULT_SUPPLIER_QUOTATIONS } from './fixtures';
 
-const DATA_DIR = path.resolve(process.cwd(), 'data');
+const scryptAsync = promisify(scrypt) as (
+  password: string,
+  salt: string,
+  keylen: number
+) => Promise<Buffer>;
+
+const OPERATOR_SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+const MAX_OPERATOR_SESSIONS = 50;
+
+export class SupplierValidationError extends Error {
+  public readonly statusCode = 400;
+  public readonly details: Record<string, unknown>;
+
+  constructor(message: string, details: Record<string, unknown> = {}) {
+    super(message);
+    this.name = 'SupplierValidationError';
+    this.details = details;
+  }
+}
+
+export function validateSupplierBatch(suppliers: SupplierQuotation[]): void {
+  if (!Array.isArray(suppliers) || suppliers.length === 0) {
+    throw new SupplierValidationError('At least one supplier quotation is required.');
+  }
+  if (suppliers.length > 12) {
+    throw new SupplierValidationError('At most 12 supplier quotations are allowed.');
+  }
+
+  const seenIds = new Set<string>();
+  const duplicateIds = new Set<string>();
+  const seenDocRefs = new Set<string>();
+  const duplicateDocRefs = new Set<string>();
+
+  for (const s of suppliers) {
+    const id = typeof s.id === 'string' ? s.id.trim() : '';
+    const docRef = typeof s.documentRef === 'string' ? s.documentRef.trim().toLowerCase() : '';
+    if (!id) {
+      throw new SupplierValidationError('Every supplier quotation must have a non-empty id.');
+    }
+    if (!docRef) {
+      throw new SupplierValidationError(
+        `Supplier "${id}" must have a non-empty documentRef.`
+      );
+    }
+    if (seenIds.has(id)) {
+      duplicateIds.add(id);
+    } else {
+      seenIds.add(id);
+    }
+    if (seenDocRefs.has(docRef)) {
+      duplicateDocRefs.add(s.documentRef.trim());
+    } else {
+      seenDocRefs.add(docRef);
+    }
+  }
+
+  if (duplicateIds.size > 0 || duplicateDocRefs.size > 0) {
+    const parts: string[] = [];
+    if (duplicateIds.size > 0) {
+      parts.push(`duplicate supplier ID(s): ${Array.from(duplicateIds).join(', ')}`);
+    }
+    if (duplicateDocRefs.size > 0) {
+      parts.push(`duplicate document reference(s): ${Array.from(duplicateDocRefs).join(', ')}`);
+    }
+    throw new SupplierValidationError(`Invalid supplier batch (${parts.join('; ')}).`, {
+      duplicateIds: Array.from(duplicateIds),
+      duplicateDocumentRefs: Array.from(duplicateDocRefs),
+    });
+  }
+}
+
+const DATA_DIR = process.env.NEXORA_DATA_DIR
+  ? path.resolve(process.env.NEXORA_DATA_DIR)
+  : path.resolve(process.cwd(), 'data');
 const DB_PATH = path.join(DATA_DIR, 'nexora.db');
 
 export interface ServerAgentRecord extends AgentProfile {
@@ -1003,27 +1077,39 @@ class NexoraDatabase {
   }
 
   public saveSuppliers(suppliers: SupplierQuotation[]): void {
-    this.db.exec('DELETE FROM suppliers;');
+    validateSupplierBatch(suppliers);
     const stmt = this.db.prepare(
       'INSERT INTO suppliers (id, data_json, sort_order) VALUES (?, ?, ?)'
     );
-    suppliers.forEach((s, idx) => {
-      stmt.run(s.id, JSON.stringify({ ...s, isSynthetic: true }), idx);
-    });
+    this.db.exec('BEGIN IMMEDIATE;');
+    try {
+      this.db.exec('DELETE FROM suppliers;');
+      suppliers.forEach((s, idx) => {
+        stmt.run(s.id.trim(), JSON.stringify({ ...s, id: s.id.trim(), documentRef: s.documentRef.trim(), isSynthetic: true }), idx);
+      });
+      this.db.exec('COMMIT;');
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK;');
+      } catch {
+        // Ignore rollback error if transaction is already closed
+      }
+      throw err;
+    }
   }
 
-  // --- Operator authentication (scrypt + in-memory Bearer token) ---
+  // --- Operator authentication (async scrypt + bounded in-memory Bearer sessions) ---
 
-  private hashPasscode(passcode: string, saltHex?: string): string {
+  private async hashPasscode(passcode: string, saltHex?: string): Promise<string> {
     const salt = saltHex ?? randomBytes(16).toString('hex');
-    const derived = scryptSync(passcode, salt, 64).toString('hex');
+    const derived = (await scryptAsync(passcode, salt, 64)).toString('hex');
     return `${salt}:${derived}`;
   }
 
-  private verifyPasscodeHash(passcode: string, stored: string): boolean {
+  private async verifyPasscodeHash(passcode: string, stored: string): Promise<boolean> {
     const [salt, expectedHex] = stored.split(':');
     if (!salt || !expectedHex) return false;
-    const derived = scryptSync(passcode, salt, 64);
+    const derived = await scryptAsync(passcode, salt, 64);
     const expected = Buffer.from(expectedHex, 'hex');
     if (derived.length !== expected.length) return false;
     return timingSafeEqual(derived, expected);
@@ -1037,27 +1123,45 @@ class NexoraDatabase {
     return Boolean(this.getConfig('operator_passcode_hash'));
   }
 
-  public bootstrapOperator(passcode: string, label: string): string {
+  public async bootstrapOperator(passcode: string, label: string): Promise<string> {
     if (this.isEnvPasscodeConfigured()) {
       throw new Error('Operator passcode is configured via OPERATOR_PASSCODE environment variable');
     }
-    if (this.isLocalCredentialClaimed()) {
-      throw new Error('Operator credentials have already been claimed; please sign in');
+    if (passcode.length < 8) {
+      throw new Error('Operator passcode must be at least 8 characters.');
     }
-    this.setConfig('operator_passcode_hash', this.hashPasscode(passcode));
-    this.setConfig('operator_label', label);
+    const hash = await this.hashPasscode(passcode);
+    this.db.exec('BEGIN IMMEDIATE;');
+    try {
+      if (this.isLocalCredentialClaimed()) {
+        this.db.exec('ROLLBACK;');
+        throw new Error('Operator credentials have already been claimed; please sign in');
+      }
+      this.setConfig('operator_passcode_hash', hash);
+      this.setConfig('operator_label', label);
+      this.db.exec('COMMIT;');
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK;');
+      } catch {
+        // Ignore if already rolled back
+      }
+      throw err;
+    }
     const token = this.issueOperatorToken(label);
     this.logAudit({
       category: 'operator',
       severity: 'info',
       actor: label,
-      summary: 'First-run operator credential claimed and secured with scrypt',
+      summary: 'First-run operator credential claimed and secured with async scrypt',
       details: { method: 'bootstrap' },
     });
     return token;
   }
 
-  public authenticateOperator(passcode: string): { token: string; label: string } | null {
+  public async authenticateOperator(
+    passcode: string
+  ): Promise<{ token: string; label: string } | null> {
     const envPass = process.env.OPERATOR_PASSCODE?.trim();
     if (envPass) {
       const a = Buffer.from(sha256Hex(passcode), 'utf8');
@@ -1071,14 +1175,29 @@ class NexoraDatabase {
 
     const stored = this.getConfig('operator_passcode_hash');
     if (!stored) return null;
-    if (!this.verifyPasscodeHash(passcode, stored)) return null;
+    if (!(await this.verifyPasscodeHash(passcode, stored))) return null;
     const label = this.getConfig('operator_label') ?? 'NEXORA Operator';
     return { token: this.issueOperatorToken(label), label };
   }
 
+  private pruneExpiredSessions(now = Date.now()): void {
+    for (const [token, session] of this.operatorSessions.entries()) {
+      if (now - session.createdAt > OPERATOR_SESSION_TTL_MS) {
+        this.operatorSessions.delete(token);
+      }
+    }
+  }
+
   private issueOperatorToken(label: string): string {
+    const now = Date.now();
+    this.pruneExpiredSessions(now);
+    while (this.operatorSessions.size >= MAX_OPERATOR_SESSIONS) {
+      const oldestKey = this.operatorSessions.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.operatorSessions.delete(oldestKey);
+    }
     const token = randomBytes(32).toString('base64url');
-    this.operatorSessions.set(token, { label, createdAt: Date.now() });
+    this.operatorSessions.set(token, { label, createdAt: now });
     return token;
   }
 
@@ -1086,13 +1205,9 @@ class NexoraDatabase {
     if (!authHeader || !authHeader.startsWith('Bearer ')) return null;
     const token = authHeader.slice('Bearer '.length).trim();
     if (!token) return null;
+    this.pruneExpiredSessions();
     const session = this.operatorSessions.get(token);
     if (!session) return null;
-    // 12-hour session expiry
-    if (Date.now() - session.createdAt > 12 * 60 * 60 * 1000) {
-      this.operatorSessions.delete(token);
-      return null;
-    }
     return { label: session.label };
   }
 

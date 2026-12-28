@@ -1,4 +1,6 @@
-import 'dotenv/config';
+import dotenv from 'dotenv';
+dotenv.config({ path: '.env.local' });
+dotenv.config();
 import express, { type NextFunction, type Request, type Response } from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -22,7 +24,11 @@ import {
   runPhantomSwarmAttack,
 } from './src/server/attacks';
 import { sha256Hex, verifyProofReceipt } from './src/server/crypto';
-import { nexoraDb } from './src/server/db';
+import {
+  nexoraDb,
+  SupplierValidationError,
+  validateSupplierBatch,
+} from './src/server/db';
 import {
   DEFAULT_PROCUREMENT_REQUIREMENTS,
   DEFAULT_SUPPLIER_QUOTATIONS,
@@ -86,10 +92,79 @@ const discoverySchema = z.object({
   minimumReputation: z.number().min(0).max(100).optional(),
 });
 
-const operatorAuthSchema = z.object({
-  passcode: z.string().min(4).max(128),
+const operatorBootstrapSchema = z.object({
+  passcode: z.string().min(8).max(128),
   label: z.string().min(2).max(60).optional(),
 });
+
+const operatorLoginSchema = z.object({
+  passcode: z.string().min(1).max(128),
+});
+
+const AUTH_RATE_WINDOW_MS = 60_000;
+const AUTH_RATE_MAX_ATTEMPTS = 10;
+const authAttemptsByIp = new Map<string, { count: number; resetAt: number }>();
+
+function isLoopbackAddress(remoteAddress: string | undefined): boolean {
+  if (!remoteAddress) return false;
+  return (
+    remoteAddress === '127.0.0.1' ||
+    remoteAddress === '::1' ||
+    remoteAddress === '::ffff:127.0.0.1'
+  );
+}
+
+function checkAuthRateLimit(req: Request, res: Response, next: NextFunction): void {
+  const key = req.ip || req.socket.remoteAddress || 'unknown';
+  const now = Date.now();
+  const entry = authAttemptsByIp.get(key);
+  if (!entry || now >= entry.resetAt) {
+    authAttemptsByIp.set(key, { count: 1, resetAt: now + AUTH_RATE_WINDOW_MS });
+    next();
+    return;
+  }
+  if (entry.count >= AUTH_RATE_MAX_ATTEMPTS) {
+    const retryAfterSec = Math.max(1, Math.ceil((entry.resetAt - now) / 1000));
+    res.setHeader('Retry-After', String(retryAfterSec));
+    res.status(429).json({
+      error: `Too many authentication attempts. Try again in ${retryAfterSec}s.`,
+    });
+    return;
+  }
+  entry.count += 1;
+  next();
+}
+
+function requireSyntheticAttackLab(req: Request, res: Response, next: NextFunction): void {
+  const labFlag = process.env.NEXORA_ENABLE_ATTACK_LAB?.trim().toLowerCase();
+  if (labFlag === 'false') {
+    res.status(403).json({
+      error: 'Synthetic attack laboratory is disabled by NEXORA_ENABLE_ATTACK_LAB=false.',
+    });
+    return;
+  }
+  const isLoopback = isLoopbackAddress(req.socket.remoteAddress);
+  if (!isLoopback && labFlag !== 'true') {
+    res.status(403).json({
+      error:
+        'Synthetic attack laboratory is restricted to loopback requests unless NEXORA_ENABLE_ATTACK_LAB=true.',
+    });
+    return;
+  }
+  if (nexoraDb.getConfig('emergency_stop') === 'true') {
+    res.status(409).json({
+      error: 'Emergency Stop is active. Attack laboratory execution is blocked until operator resumes.',
+    });
+    return;
+  }
+  if (nexoraDb.getConfig('network_paused') === 'true') {
+    res.status(409).json({
+      error: 'Network is paused. Attack laboratory execution is blocked until operator resumes.',
+    });
+    return;
+  }
+  next();
+}
 
 const agentStatusSchema = z.object({
   status: z.enum(['active', 'suspended', 'revoked']),
@@ -189,28 +264,36 @@ app.get('/api/auth/operator/status', (req, res) => {
   res.json(getOperatorStatus(req));
 });
 
-app.post('/api/auth/operator/bootstrap', (req, res) => {
-  const parsed = operatorAuthSchema.safeParse(req.body);
+app.post('/api/auth/operator/bootstrap', checkAuthRateLimit, async (req, res) => {
+  const allowRemote = process.env.NEXORA_ALLOW_REMOTE_BOOTSTRAP?.trim().toLowerCase() === 'true';
+  if (!isLoopbackAddress(req.socket.remoteAddress) && !allowRemote) {
+    res.status(403).json({
+      error:
+        'Operator bootstrap is restricted to local loopback connections. Set OPERATOR_PASSCODE in the environment for remote deployments.',
+    });
+    return;
+  }
+  const parsed = operatorBootstrapSchema.safeParse(req.body);
   if (!parsed.success) {
-    res.status(400).json({ error: 'Provide a passcode of at least 4 characters.' });
+    res.status(400).json({ error: 'Provide a passcode of at least 8 characters.' });
     return;
   }
   try {
     const label = parsed.data.label?.trim() || 'Human Operator';
-    const token = nexoraDb.bootstrapOperator(parsed.data.passcode, label);
+    const token = await nexoraDb.bootstrapOperator(parsed.data.passcode, label);
     res.json({ token, label, status: getOperatorStatus(req) });
   } catch (err) {
     res.status(409).json({ error: err instanceof Error ? err.message : 'Bootstrap failed' });
   }
 });
 
-app.post('/api/auth/operator/login', (req, res) => {
-  const parsed = operatorAuthSchema.safeParse(req.body);
+app.post('/api/auth/operator/login', checkAuthRateLimit, async (req, res) => {
+  const parsed = operatorLoginSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: 'Invalid passcode format.' });
     return;
   }
-  const auth = nexoraDb.authenticateOperator(parsed.data.passcode);
+  const auth = await nexoraDb.authenticateOperator(parsed.data.passcode);
   if (!auth) {
     res.status(401).json({ error: 'Invalid operator passcode.' });
     return;
@@ -287,7 +370,7 @@ app.get('/api/suppliers', (_req, res) => {
   });
 });
 
-app.put('/api/suppliers', (req, res) => {
+app.put('/api/suppliers', requireOperator, (req, res) => {
   const parsed = z.object({ suppliers: z.array(supplierSchema).min(1).max(12) }).safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: 'Invalid supplier quotation payload', details: parsed.error.flatten() });
@@ -295,21 +378,42 @@ app.put('/api/suppliers', (req, res) => {
   }
   const sanitized: SupplierQuotation[] = parsed.data.suppliers.map((s) => ({
     ...s,
+    id: s.id.trim(),
+    documentRef: s.documentRef.trim(),
     isSynthetic: true,
   }));
-  nexoraDb.saveSuppliers(sanitized);
+  try {
+    validateSupplierBatch(sanitized);
+    nexoraDb.saveSuppliers(sanitized);
+  } catch (err) {
+    if (err instanceof SupplierValidationError) {
+      res.status(err.statusCode).json({ error: err.message, details: err.details });
+      return;
+    }
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to save suppliers' });
+    return;
+  }
+  const actor = (req as Request & { operatorLabel?: string }).operatorLabel ?? 'Operator';
   nexoraDb.logAudit({
     category: 'task',
     severity: 'info',
-    actor: 'USER',
+    actor,
     summary: `Updated ${sanitized.length} synthetic supplier quotation(s)`,
     details: { suppliers: sanitized.map((s) => s.supplierName) },
   });
   res.json({ suppliers: nexoraDb.listSuppliers() });
 });
 
-app.post('/api/suppliers/reset', (_req, res) => {
+app.post('/api/suppliers/reset', requireOperator, (req, res) => {
+  const actor = (req as Request & { operatorLabel?: string }).operatorLabel ?? 'Operator';
   nexoraDb.saveSuppliers(DEFAULT_SUPPLIER_QUOTATIONS);
+  nexoraDb.logAudit({
+    category: 'operator',
+    severity: 'info',
+    actor,
+    summary: 'Reset synthetic supplier quotations to defaults',
+    details: { count: DEFAULT_SUPPLIER_QUOTATIONS.length },
+  });
   res.json({
     suppliers: nexoraDb.listSuppliers(),
     defaultRequirements: DEFAULT_PROCUREMENT_REQUIREMENTS,
@@ -344,7 +448,7 @@ app.get('/api/tasks/:id', (req, res) => {
   res.json({ task });
 });
 
-app.post('/api/tasks/run', async (req, res) => {
+app.post('/api/tasks/run', requireOperator, async (req, res) => {
   const parsed = z
     .object({
       requirements: requirementsSchema.optional(),
@@ -358,11 +462,26 @@ app.post('/api/tasks/run', async (req, res) => {
 
   const requirements = parsed.data.requirements ?? DEFAULT_PROCUREMENT_REQUIREMENTS;
   const suppliers = parsed.data.suppliers
-    ? parsed.data.suppliers.map((s) => ({ ...s, isSynthetic: true as const }))
+    ? parsed.data.suppliers.map((s) => ({
+        ...s,
+        id: s.id.trim(),
+        documentRef: s.documentRef.trim(),
+        isSynthetic: true as const,
+      }))
     : nexoraDb.listSuppliers();
 
   if (parsed.data.suppliers) {
-    nexoraDb.saveSuppliers(suppliers);
+    try {
+      validateSupplierBatch(suppliers);
+      nexoraDb.saveSuppliers(suppliers);
+    } catch (err) {
+      if (err instanceof SupplierValidationError) {
+        res.status(err.statusCode).json({ error: err.message, details: err.details });
+        return;
+      }
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to save suppliers' });
+      return;
+    }
   }
 
   try {
@@ -450,8 +569,9 @@ app.get('/api/attacks', (_req, res) => {
   });
 });
 
-app.post('/api/attacks/:key/run', (req, res) => {
+app.post('/api/attacks/:key/run', requireOperator, requireSyntheticAttackLab, (req, res) => {
   const key = req.params.key;
+  const actor = (req as Request & { operatorLabel?: string }).operatorLabel ?? 'Operator';
   try {
     let result;
     if (key === 'impostor') {
@@ -464,6 +584,13 @@ app.post('/api/attacks/:key/run', (req, res) => {
       const r1 = runImpostorAttack();
       const r2 = runPhantomSwarmAttack();
       const r3 = runFalseProphetAttack();
+      nexoraDb.logAudit({
+        category: 'security',
+        severity: 'warning',
+        actor,
+        summary: 'Executed all 3 synthetic attack scenarios in isolated laboratory mode',
+        details: { scenarios: ['impostor', 'phantom_swarm', 'false_prophet'] },
+      });
       res.json({
         results: [r1, r2, r3],
         agents: nexoraDb.listAgents(true),
@@ -475,6 +602,13 @@ app.post('/api/attacks/:key/run', (req, res) => {
       res.status(400).json({ error: `Unknown attack scenario "${key}"` });
       return;
     }
+    nexoraDb.logAudit({
+      category: 'security',
+      severity: 'warning',
+      actor,
+      summary: `Executed synthetic attack scenario "${key}" in isolated laboratory mode`,
+      details: { scenario: key, status: result.status },
+    });
     res.json({
       result,
       agents: nexoraDb.listAgents(true),
@@ -570,6 +704,7 @@ app.use('/api', (_req, res) => {
 });
 
 const PORT = Number(process.env.PORT || 3000);
+const HOST = process.env.HOST?.trim() || '127.0.0.1';
 
 async function start() {
   const distDir = path.resolve(process.cwd(), 'dist');
@@ -589,8 +724,8 @@ async function start() {
     app.use(vite.middlewares);
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`NEXORA Trust Network server listening on http://localhost:${PORT}`);
+  app.listen(PORT, HOST, () => {
+    console.log(`NEXORA Trust Network server listening on http://${HOST}:${PORT}`);
   });
 }
 
