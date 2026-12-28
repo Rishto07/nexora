@@ -13,3 +13,4 @@ data/
 *.sqlite
 *.sqlite3
 .playwright-cli/
+nexora-dumroo-submission.zip

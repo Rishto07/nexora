@@ -42,3 +42,9 @@ Chronological record of actual engineering mistakes found, changes made, and rej
 - **End-to-end production server verification:** Measured startup (`1168ms`, restart `1006ms`), unauthenticated attack rejection (`401`), all 3 mandatory attacks (`PASS`, `8/8`, `8/8`, persisted `FAILED`/`receiptId: null`), offline CLI tamper matrix (valid `exit 0` `FULLY_VERIFIED`, 5 tampered variants `exit 1` `INVALID`), persistence across restart, `npm audit --omit=dev` (`0` vulnerabilities), and secret scan (`0` matches).
 - **Mistake caught in clean-install script:** First two attempts failed with `spawnSync` ENOENT because `tar` decoded the UTF-8 em-dash folder name `—` in Windows OEM codepage; fixed by locating the extracted directory dynamically with `fs.readdirSync(extDir).find(d => d.startsWith('nexora-'))`.
 - **Honest disclosures:** `LIVE_GEMINI_NOT_VERIFIED` (`GEMINI_API_KEY` unset) and browser E2E `NOT_TESTED` in this turn; both remain explicit prerequisites before final Phase 06 submission.
+
+## Phase 06 — FINAL DOOMSDAY ABSOLUTE (28 Dec 2026)
+
+- **Documentation & submission packaging:** Finalized `README.md`, `ARCHITECTURE.md`, `SECURITY.md`, `SUBMISSION.md` (1-page report), `DEMO_GUIDE.md`, `DEMO_VOICEOVER.md`, `FINALIST_GUIDE.md`, `SUBMISSION_CHECKLIST.md`, `RELEASE_VERDICT.md`, and `PHASE_06_FINAL_DOOMSDAY.md`.
+- **Final quality gate:** Re-verified `npm test` (`33/33`), `npm run lint` (`0` errors), `npm run build` (`0` warnings), and clean submission ZIP packaging from Git (zero secrets, zero `node_modules`, zero runtime DBs).
+- **Honest verdict:** `CONDITIONAL_READY` — disclosed `LIVE_GEMINI_NOT_VERIFIED` (`GEMINI_API_KEY` unset), interactive browser E2E `NOT_TESTED`, PDF export of `SUBMISSION.md`, and demo video recording as the exact remaining human actions before 28 Dec 2026, 7:00 PM IST.

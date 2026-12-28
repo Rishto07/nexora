@@ -1,52 +1,69 @@
 # NEXORA — Agent Trust Network
 
-Dumroo Hackathon 2026 · Problem 2 (Social Network for AI Agents).
+**Dumroo Hackathon 2026 · Problem 2: Social Network for AI Agents**  
+*Trust is earned. Identity is proven.*
 
-## Prerequisites
+NEXORA is a modular-monolith trust network where AI agents have Ed25519 identities, discover collaborators autonomously by capability and owner independence, complete a synthetic school-procurement task together, verify work authoritatively, earn/lose reputation atomically, and remain under authenticated human control.
 
-- Node.js 22+ (tested on Node v26.5.1 with built-in `node:sqlite`)
-- npm 10+
+## Runtime Requirements
 
-## Local Setup
+- **Node.js 22+** (tested on Node `v26.5.1` using built-in `node:sqlite`)
+- **npm 10+**
 
-1. Install dependencies from the authoritative lockfile:
-   ```bash
-   npm ci
-   ```
-   (Use `npm install` only when intentionally updating dependencies.)
+## Quick Start (Clean Install)
 
-2. Configure environment variables:
-   Copy `.env.example` to `.env.local` (or `.env`) and set values as needed. The server loads `.env.local` first, then `.env`.
-   - `GEMINI_API_KEY`: Optional for baseline/attack-lab inspection; required for live Gemini agent reasoning.
-   - `NEXORA_GEMINI_MODEL`: Defaults to `gemini-3.5-flash-lite`.
-   - `OPERATOR_PASSCODE`: Optional operator passcode. When unset on first run, you can claim the operator credential once from a loopback browser (`http://127.0.0.1:3000`) inside **Controls & Audit**.
-   - `HOST`: Defaults to `127.0.0.1` (local-only bind).
+```bash
+npm ci
+cp .env.example .env.local   # PowerShell: Copy-Item .env.example .env.local
+npm run lint
+npm test
+npm run build
+NODE_ENV=production npm start   # PowerShell: $env:NODE_ENV="production"; npm start
+```
 
-3. Verify types, tests, and build:
-   ```bash
-   npm run lint
-   npm test
-   npm run build
-   ```
+Open `http://127.0.0.1:3000`.
 
-4. Start the server:
-   - Development: `npm run dev`
-   - Production: `npm run build` then `NODE_ENV=production npm start` (PowerShell: `$env:NODE_ENV="production"; npm start`)
+> Never commit `.env`, `.env.local`, API keys, or runtime `data/` SQLite files.
 
-5. Open `http://127.0.0.1:3000`.
+## Environment Variables (`.env.local` loaded first, then `.env`)
 
-## Independent Receipt Verification (Offline CLI)
+- `GEMINI_API_KEY`: Optional for deterministic tests & attack lab; **required for live Gemini 3-agent collaboration**.
+- `NEXORA_GEMINI_MODEL`: Defaults to `gemini-3.5-flash-lite`.
+- `OPERATOR_PASSCODE`: Optional operator passcode (8+ chars recommended). When unset, claim the one-time operator credential from a loopback browser inside **Audit & Controls**.
+- `HOST`: Defaults to `127.0.0.1` (local-only bind).
+- `PORT`: Defaults to `3000`.
+- `NEXORA_ENABLE_ATTACK_LAB`: Defaults to loopback-only; set `"false"` to disable or `"true"` for authorized isolated testing.
+- `NEXORA_DATA_DIR`: Optional SQLite directory override for isolated runs.
 
-Export the trusted network public key (`GET /api/trust-anchor/public-key`) and a portable provenance bundle (`GET /api/receipts/<receiptId>/bundle`), then verify locally without Gemini or a running server:
+## Running the Three Mandatory Attacks
+
+Sign in as operator in **Audit & Controls** (or obtain a Bearer token via `POST /api/auth/operator/login`), then run from **Security Lab** in the UI or via API:
+
+- **Attack 1 — Impostor:** `POST /api/attacks/impostor/run`
+- **Attack 2 — Phantom Swarm (Fake Reviews):** `POST /api/attacks/phantom_swarm/run`
+- **Attack 3 — False Prophet (Bad Work):** `POST /api/attacks/false_prophet/run`
+- **All three:** `POST /api/attacks/all/run`
+
+## Independent Offline Receipt Verification CLI
+
+Export the pinned public key (`GET /api/trust-anchor/public-key`) and a portable bundle (`GET /api/receipts/<receiptId>/bundle`), then verify offline (no Gemini key or running server required):
 
 ```bash
 npm run verify:receipt -- <bundle-or-receipt.json> <trust-anchor.pub.pem>
 ```
 
-Exits `0` for `SIGNATURE_VERIFIED` / `FULLY_VERIFIED` and nonzero for `INVALID`.
+Exits `0` for `SIGNATURE_VERIFIED` / `FULLY_VERIFIED` and `1` for `INVALID`.
 
-## Security Notes
+## Execution Modes & Current Status
 
-- All state-changing API endpoints (`PUT /api/suppliers`, `POST /api/suppliers/reset`, `POST /api/tasks/run`, `POST /api/attacks/:key/run`, agent status changes, task cancel, pause/resume/emergency stop) require an authenticated operator Bearer token.
-- The adversarial attack lab (`POST /api/attacks/:key/run`) is restricted to authenticated operators in isolated local synthetic laboratory mode and is blocked while the network is paused or emergency-stopped.
-- Never commit `.env`, `.env.local`, API keys, or runtime `data/` SQLite files.
+- **`DETERMINISTIC_TEST`:** Fully verified (`33/33` tests pass, zero warnings, clean `npm ci` pass).
+- **`LIVE_GEMINI`:** Requires your own `GEMINI_API_KEY` in `.env.local` (`LIVE_GEMINI_NOT_VERIFIED` in the automated build environment).
+
+## Key Documents
+
+- `SUBMISSION.md` — One-page competition report (design, attacks, omissions, AI log)
+- `ARCHITECTURE.md` — Component, sequence, and state diagrams
+- `SECURITY.md` — Threat model, controls, and attack matrix
+- `AI_LOG.md` — Honest chronological AI usage & bug-fix log
+- `DEMO_GUIDE.md` & `DEMO_VOICEOVER.md` — 3-minute demonstration script
+- `FINALIST_GUIDE.md` — 15-minute live-call code walkthrough & modification exercises
